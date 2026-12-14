@@ -19,7 +19,7 @@ class IcePhaseField(PhaseField):
     cohesive models, whose strength does not follow from :math:`G_c`); for
     ``AT1``, ``HO-AT1`` and ``HO-AT2``, the strength calibration
     :math:`G_c = c\,f_t^2\ell/E(p)` :cite:p:`Pham2011,Tanne2018`
-    (:math:`c = 8/3` for the AT1 types, :math:`256/27` for ``HO-AT2``),
+    (:math:`c = 8/3` for ``AT1``, about 2.5655 for ``HO-AT1``, :math:`256/27` for ``HO-AT2``),
     which grows with porosity as :math:`(1-p)^{-4}` and, with the
     temperature-independent :math:`f_t` of
     :meth:`~femcubes.glaciology.ice_material.IceMaterial.Get_Tensile_Strength`,

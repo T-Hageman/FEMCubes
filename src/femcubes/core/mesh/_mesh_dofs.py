@@ -1,6 +1,7 @@
 """Field, mixed-space, and output-preparation helpers for the mesh class."""
 
-from basix.ufl import element, quadrature_element
+import basix
+from basix.ufl import blocked_element, custom_element, element, quadrature_element
 from basix import LagrangeVariant
 from dolfinx import fem, mesh as dmesh
 from dolfinx.graph import adjacencylist
@@ -12,13 +13,15 @@ from ufl import MixedFunctionSpace, extract_blocks, TestFunction, TestFunctions,
 from ufl import Coefficient, Measure, dx, sqrt
 from ufl import Mesh as ufl_mesh
 from ufl import replace as ufl_replace
-from ufl.algorithms.analysis import extract_coefficients, extract_constants
+from ufl.algorithms.analysis import extract_coefficients, extract_constants, extract_elements
 from ufl.algorithms.apply_algebra_lowering import apply_algebra_lowering
 from ufl.algorithms.apply_derivatives import apply_derivatives
 from ufl.corealg.map_dag import map_expr_dag
 from ufl.corealg.multifunction import MultiFunction
 from ufl.domain import extract_domains
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as dataclass_replace
+import math
+import numbers
 from typing import Any, Dict, Optional, List, Tuple
 
 from femcubes.core.utils.mpi_utils import mprint
@@ -46,7 +49,10 @@ _MANDEL_COMPONENT_SUFFIXES = {
     "xy": (5, 1.0 / sqrt(2.0)),
 }
 
-_STANDARD_FIELD_FAMILIES = {"CG", "DG"}
+#: Quadratic Lagrange enriched with bubbles: the displacement space of the conforming Crouzeix-Raviart element.
+_BUBBLE_FAMILY = "CG_Bubble"
+#: Finite-element families with DOFs on the mesh entities (all but quadrature and global fields).
+_STANDARD_FIELD_FAMILIES = {"CG", "DG", _BUBBLE_FAMILY}
 _GLOBAL_FAMILY = "Global"  # one scalar DOF for the whole problem, e.g. a metal potential
 
 
@@ -57,6 +63,12 @@ class FieldDefinition:
     The legacy ``field_type`` and ``field_order`` dictionaries remain
     available for compatibility, while this structured definition is the
     source of truth for recreating fields after a mesh change.
+
+    ``lower_bound`` and ``upper_bound`` (quadrature fields only) are the
+    closed admissible range of the field's values, ``None`` for no limit;
+    adaptive refinement clips the values it computes for the children of a
+    split cell to it, see
+    :meth:`Mesh.Add_Quadrature_Field <femcubes.core.mesh._mesh_dofs._MeshDOFs.Add_Quadrature_Field>`.
     """
 
     name: str
@@ -65,6 +77,8 @@ class FieldDefinition:
     degree: int
     value_shape: Tuple[int, ...] = ()
     quadrature_degree: Optional[int] = None
+    lower_bound: Optional[float] = None
+    upper_bound: Optional[float] = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name:
@@ -79,6 +93,17 @@ class FieldDefinition:
             raise TypeError("Field value_shape must be a tuple.")
         if any(isinstance(value, bool) or not isinstance(value, int) or value < 1 for value in self.value_shape):
             raise ValueError("Field value_shape entries must be positive integers.")
+        for side in ("lower_bound", "upper_bound"):
+            value = getattr(self, side)
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, numbers.Real) or not math.isfinite(value):
+                raise ValueError(f"Field {side} must be a finite number or None, not {value!r}.")
+            if self.family != "Quadrature":
+                raise ValueError(f"Field {side} (admissible range) applies to quadrature fields only.")
+            object.__setattr__(self, side, float(value))
+        if self.lower_bound is not None and self.upper_bound is not None and not self.lower_bound < self.upper_bound:
+            raise ValueError(f"Field lower_bound {self.lower_bound} must be below upper_bound {self.upper_bound}.")
 
         if self.family == _GLOBAL_FAMILY:
             if self.degree != 0 or self.value_shape or self.quadrature_degree is not None:
@@ -95,6 +120,8 @@ class FieldDefinition:
         else:
             if self.degree < 0:
                 raise ValueError("CG/DG field degree must be nonnegative.")
+            if self.family == _BUBBLE_FAMILY and self.degree != 2:
+                raise ValueError(f"{_BUBBLE_FAMILY} fields are quadratic (degree 2), not degree {self.degree}.")
             if self.quadrature_degree is not None:
                 raise ValueError("CG/DG fields cannot define quadrature_degree.")
 
@@ -103,7 +130,10 @@ class FieldDefinition:
 
         Descriptions are labels rather than storage contracts.  Re-registering
         a field with a different description therefore preserves the original
-        function and label, matching the established FEMCubes behavior.
+        function and label, matching the established FEMCubes behavior.  The
+        admissible range is not part of the storage either; registrations
+        combine their ranges (see
+        :meth:`Mesh.Add_Quadrature_Field <femcubes.core.mesh._mesh_dofs._MeshDOFs.Add_Quadrature_Field>`).
         """
 
         if not isinstance(other, FieldDefinition):
@@ -351,8 +381,28 @@ class _MeshDOFs:
             Internal field identifier used throughout the code base.
         field_description : str
             Human-readable label stored on the DOLFINx function.
-        space : {"CG", "DG"}
-            Finite-element family.
+        space : {"CG", "DG", "CG_Bubble"}
+            Finite-element family: continuous Lagrange (Bernstein basis),
+            discontinuous Lagrange, or ``"CG_Bubble"``, the quadratic
+            Lagrange space (order 2 only) enriched with the bubble of each
+            cell (the product of its barycentric coordinates: cubic on
+            triangles, quartic on tetrahedra) and, on tetrahedra, with the
+            bubbles of the faces (the product of the three barycentric
+            coordinates of a face, cubic). This is the displacement
+            (velocity) space of the conforming Crouzeix-Raviart element,
+            inf-sup stable together with a discontinuous linear pressure
+            (``"DG"`` of order 1) on any shape-regular triangulation
+            (Crouzeix and Raviart 1973; Boffi, Brezzi and Fortin 2013,
+            Examples 8.6.1 and 8.7.2). Its DOFs are those of the Bernstein
+            element on vertices and edges and the values at the centroids of
+            the faces (tetrahedra) and of the cell. The bubbles vanish at the
+            vertices and edge midpoints, so the DG output of the field (of
+            order 2) holds its values there. Adaptive refinement interpolates
+            the field into the children of split cells: exact for its
+            quadratic part, not for the bubbles of the parent, as the
+            enriched spaces of a cell and of its children are not nested.
+            See "Bubble-enriched fields" in the mesh documentation for the
+            quadrature degrees its forms need.
         order : int
             Polynomial order of the scalar field.
         domain : str, optional
@@ -384,7 +434,37 @@ class _MeshDOFs:
         )
         return self._register_field_definition(definition, domain)
 
-    def Add_Quadrature_Field(self, field_name: str, field_description: str, size: Optional[Tuple[int, ...]] = None, domain: str = FULL_DOMAIN):
+    def Get_Field_Family(self, field_name: str, families: Tuple[str, ...]) -> str:
+        """Return the family of a field set in ``params.Field_Families``, or ``"CG"`` if not set there.
+
+        ``Field_Families`` (optional) maps field names to finite-element
+        families, e.g. ``{"u": "CG_Bubble"}``. A model that lets the user
+        choose the family of a field it registers reads it here, before the
+        field is registered, with ``families`` the families its weak form
+        supports, and registers the field and the fields that share its space
+        (committed values, time derivatives) with it. All models registering
+        the same field read the same entry, so their registrations agree (a
+        field registered twice must have the same family, degree and shape).
+        Whether the family admits the order of the field is checked at
+        registration (``"CG_Bubble"`` is quadratic only).
+
+        Raises
+        ------
+        ValueError
+            If ``Field_Families`` is not a dict, or the family of
+            ``field_name`` is not one of ``families``.
+        """
+        chosen = getattr(self.params, "Field_Families", {})
+        if not isinstance(chosen, dict):
+            raise ValueError(f"Field_Families must be a dict from field names to families, not {chosen!r}.")
+        family = chosen.get(field_name, "CG")
+        if family not in families:
+            raise ValueError(f"Field_Families['{field_name}'] must be one of {list(families)}, the families of "
+                             f"'{field_name}' its models support, not {family!r}.")
+        return family
+
+    def Add_Quadrature_Field(self, field_name: str, field_description: str, size: Optional[Tuple[int, ...]] = None, domain: str = FULL_DOMAIN,
+                             lower_bound: Optional[float] = None, upper_bound: Optional[float] = None):
         """Create or return a quadrature-space field.
 
         Quadrature fields are stored in a cached quadrature function space
@@ -392,8 +472,23 @@ class _MeshDOFs:
         used for internal variables such as stresses or history terms that
         are evaluated at quadrature points rather than nodal DOFs. See
         :meth:`Add_Field` for the meaning of ``domain``.
+
+        ``lower_bound`` and ``upper_bound`` declare the admissible range of
+        the field's values, a closed interval; ``None`` (the default) is no
+        limit on that side, and without either the field is unbounded.
+        Adaptive refinement clips the values it computes for the children of
+        split cells, every component alike, to this range (see "Admissible
+        range of quadrature fields" in the mesh documentation); nothing else
+        reads it.  Declare it for internal variables whose polynomial
+        transfer could otherwise leave the values for which the model is
+        defined, e.g. ``lower_bound=0.0`` for an accumulated plastic strain.
+        For a quantity in an open interval such as (0, 1], the model gives
+        the smallest value it accepts as ``lower_bound``.  The limits must
+        be finite, with ``lower_bound < upper_bound``.  Registrations of the
+        same field combine their ranges: a limit declared once applies, and
+        a limit declared again must have the same value.
         """
-        quad_degree = getattr(self.params, "Quadrature_Degree", 2)
+        quad_degree = self.quadrature_degree
         value_shape = () if size is None else tuple(size)
         definition = FieldDefinition(
             name=field_name,
@@ -402,6 +497,8 @@ class _MeshDOFs:
             degree=-1,
             value_shape=value_shape,
             quadrature_degree=quad_degree,
+            lower_bound=lower_bound,
+            upper_bound=upper_bound,
         )
         return self._register_field_definition(definition, domain)
 
@@ -836,14 +933,16 @@ class _MeshDOFs:
 
         Models should integrate their weak forms with this measure, so that
         a model restricted to e.g. ``"domain:centre"`` only contributes
-        there. For the full domain this is the plain ``dx`` of the mesh. On
-        axisymmetric meshes, it multiplies every integrand by the radius.
+        there. For the full domain this is the ``dx`` of the whole mesh. It
+        integrates with the mesh's quadrature rule (see
+        :attr:`quadrature_degree`). On axisymmetric meshes, it multiplies
+        every integrand by the radius.
         """
-        measure = Measure("dx", domain=self.mesh)
+        measure = self.Get_Measure("dx")
         if domain != FULL_DOMAIN:
             tags = self.get_domain_tags(domain)
             if not set(tags) >= set(self.domain_markers.values()):
-                measure = Measure("dx", domain=self.mesh, subdomain_data=self.cell_tags)(tags)
+                measure = self.Get_Measure("dx", subdomain_data=self.cell_tags)(tags)
         return WeightedMeasure(measure, self.Get_Integration_Weight()) if self.axisymmetric else measure
 
     def Get_Field_Dofs(self, field_name: str, domain: str = None) -> Optional[np.ndarray]:
@@ -891,9 +990,8 @@ class _MeshDOFs:
         return dofs
 
     def Get_Interior_Facet_Integrator(self):
-        """Return a UFL interior-facet integration measure ``dS`` for the mesh."""
-        import ufl
-        return ufl.Measure("dS", domain=self.mesh)
+        """Return the interior-facet integration measure ``dS`` of the mesh, with the mesh's quadrature rule."""
+        return self.Get_Measure("dS")
 
     def Interface_Integral(self, integrand, interface: str, normal_from: Optional[str] = None):
         """Return the Gauss-integrated form ``integrand * dS`` over an interior interface.
@@ -938,7 +1036,7 @@ class _MeshDOFs:
         entities, plus_cells, minus_cells = self._interface_integration_entities(interface, normal_from)
         restrictor = _InterfaceSideRestrictor(lambda terminal: self._interface_side(terminal, interface, plus_cells, minus_cells))
         restricted = map_expr_dag(restrictor, apply_derivatives(apply_algebra_lowering(integrand)))
-        dS = Measure("dS", domain=self.mesh, subdomain_data=[(1, entities.ravel())])
+        dS = self.Get_Measure("dS", subdomain_data=[(1, entities.ravel())])
         return restricted * dS(1)
 
     def Add_Global_Field_Placeholders(self, blocks, step: int, role: str):
@@ -960,7 +1058,7 @@ class _MeshDOFs:
             if not self.Is_Global_Field(name):
                 continue
             space = self.fields[name].function_space
-            zero, dx_global = fem.Constant(space.mesh, 0.0), Measure("dx", domain=space.mesh)
+            zero, dx_global = fem.Constant(space.mesh, 0.0), self.Get_Measure("dx", mesh=space.mesh)
             if role == "F" and blocks[i] is None:
                 blocks[i] = zero * TestFunction(space) * dx_global
             elif role != "F" and blocks[i][i] is None:
@@ -995,20 +1093,39 @@ class _MeshDOFs:
                 field.x.scatter_forward()
 
     def Compile_Form(self, form):
-        """Compile a UFL form for assembly on this mesh.
+        """Compile a UFL form, or a (nested) list of block forms, for assembly on this mesh.
 
         Forms that involve the test/trial functions of a monolithic step
         (several fields) are split into one block per field before
         compilation. The entity maps of all submeshes are always supplied, so
-        forms may mix fields on different (sub)meshes.
+        forms may mix fields on different (sub)meshes. The forms of every
+        step are compiled here.
+
+        Every cell and facet integral must integrate with the mesh's
+        quadrature rule: its measure carries ``quadrature_degree`` equal to
+        :attr:`quadrature_degree` (the mesh's integrators and
+        :meth:`Get_Measure` provide it), with the default scheme or a scheme
+        declared explicitly with that degree, and every quadrature field in
+        it has the mesh's rule (quadrature fields only in cell integrals of
+        the default scheme). This keeps each residual and its tangent at the
+        same points.
 
         Returns
         -------
         dolfinx.fem.Form or list
             A compiled form, or a (nested) list of compiled block forms when
-            ``form`` contains block arguments of a monolithic step.
+            ``form`` is a list or contains block arguments of a monolithic
+            step.
+
+        Raises
+        ------
+        ValueError
+            If an integral does not use the mesh's quadrature rule.
         """
+        self._require_mesh_quadrature(form)
         entity_maps = self.get_entity_maps() or None
+        if isinstance(form, (list, tuple)):
+            return fem.form(form, entity_maps=entity_maps)
         if any(argument.part() is not None for argument in form.arguments()):
             return fem.form(extract_blocks(form), entity_maps=entity_maps)
         return fem.form(form, entity_maps=entity_maps)
@@ -1632,6 +1749,8 @@ class _MeshDOFs:
                     f"Field '{definition.name}' is already registered with an incompatible "
                     f"definition: existing={existing_definition}, requested={definition}."
                 )
+            existing_definition = self._combine_admissible_ranges(existing_definition, definition)
+            self.field_definitions[definition.name] = existing_definition
             domains = self._field_domains[definition.name]
             if domain not in domains:
                 support_key = self._resolve_support_key(domains + [domain])
@@ -1663,6 +1782,19 @@ class _MeshDOFs:
         self._field_domains[definition.name] = [domain]
         self._field_support_keys[definition.name] = support_key
         return field
+
+    @staticmethod
+    def _combine_admissible_ranges(existing: FieldDefinition, requested: FieldDefinition) -> FieldDefinition:
+        """PRIVATE: Return ``existing`` with the limits of both registrations; a limit declared by both must agree."""
+        limits = {}
+        for side in ("lower_bound", "upper_bound"):
+            old, new = getattr(existing, side), getattr(requested, side)
+            if old is not None and new is not None and old != new:
+                raise ValueError(f"Field '{existing.name}' is already registered with {side}={old}; requested {new}.")
+            limits[side] = old if new is None else new
+        if limits == {"lower_bound": existing.lower_bound, "upper_bound": existing.upper_bound}:
+            return existing
+        return dataclass_replace(existing, **limits)
 
     def _create_field_on_support(self, definition: FieldDefinition, support_key) -> fem.Function:
         """PRIVATE: Create a field's function on the full mesh or its submesh."""
@@ -1787,6 +1919,9 @@ class _MeshDOFs:
     def _create_element_on_mesh(target_mesh, space: str, order: int, shape: Optional[Tuple] = None):
         """PRIVATE: Create a standard element for an explicit mesh."""
 
+        if space == _BUBBLE_FAMILY:
+            scalar = _bubble_enriched_element(target_mesh.basix_cell(), order)
+            return scalar if shape is None else blocked_element(scalar, shape=tuple(shape))
         if space not in ["CG", "DG"]:
             raise ValueError(f"Unsupported function space: {space}")
 
@@ -1864,6 +1999,47 @@ class _MeshDOFs:
             'test_functions': test_funcs,
             'trial_functions': trial_funcs,
         }
+
+    def _require_mesh_quadrature(self, form) -> None:
+        """PRIVATE: Raise ``ValueError`` if an integral of ``form`` (a form or nested list, ``None`` entries allowed) does not use the mesh's rule.
+
+        See :meth:`Compile_Form`. Vertex integrals have no quadrature rule and are not checked.
+        """
+        if form is None:
+            return
+        if isinstance(form, (list, tuple)):
+            for item in form:
+                self._require_mesh_quadrature(item)
+            return
+        degree = self.quadrature_degree
+        for integral in form.integrals():
+            kind = integral.integral_type()
+            if kind not in ("cell", "exterior_facet", "interior_facet"):
+                continue
+            metadata = integral.metadata()
+            where = f"The {kind} integral over subdomain {integral.subdomain_id()!r} (metadata {dict(metadata)})"
+            if metadata.get("quadrature_degree") != degree:
+                raise ValueError(
+                    f"{where} does not use the mesh's quadrature degree {degree} (Quadrature_Degree). Integrate with the "
+                    "measures of the mesh (Get_Domain_Integrator, Get_Field_Boundary_Integrator, "
+                    "Get_Interior_Facet_Integrator, Get_Measure); calling a measure with metadata=, degree= or scheme= "
+                    "replaces its metadata, so give another scheme together with degree=mesh.quadrature_degree."
+                )
+            default_scheme = metadata.get("quadrature_rule", "default") == "default"
+            entity_dim = integral.ufl_domain().topological_dimension() - (kind != "cell")
+            for item in extract_elements(integral):
+                if not item.has_custom_quadrature:
+                    continue
+                points, weights = item.custom_quadrature()
+                reference = basix.make_quadrature(item.cell_type, degree)
+                if not default_scheme or item.cell.topological_dimension() != entity_dim or not (
+                    np.array_equal(points, reference[0]) and np.array_equal(weights, reference[1])
+                ):
+                    raise ValueError(
+                        f"{where} contains a quadrature field that is not on the mesh's rule: quadrature fields hold "
+                        f"the values at the points of the default rule of degree {degree} of their cells, and may only "
+                        "appear in integrals of that rule over entities of the same dimension."
+                    )
 
     def _get_quadrature_space(self, degree: int, value_shape: Tuple[int, ...]):
         """PRIVATE: Return a cached quadrature function space for one degree/shape."""
@@ -2484,3 +2660,42 @@ class _MeshDOFs:
             project_quadrature=project_quadrature,
             association=quadrature_association if project_quadrature else "point",
         )
+
+
+def _bubble_enriched_element(cell: basix.CellType, degree: int):
+    """PRIVATE: The scalar element of the family ``"CG_Bubble"`` on a simplex (see :meth:`_MeshDOFs.Add_Field`).
+
+    The polynomials of degree 2 plus the bubble of the cell (the product of all barycentric coordinates) and, on
+    tetrahedra, the bubbles of the four faces (products of three barycentric coordinates), as in Crouzeix and Raviart
+    (1973, pp. 51 and 55-56). The DOFs on vertices and edges are those of the Bernstein element of degree 2, and the
+    value at the centroid is the DOF of each face (tetrahedra) and of the cell: the trace on a facet is then
+    determined by the DOFs of that facet, so the space is continuous. Supported on triangles and tetrahedra.
+    """
+    if degree != 2:
+        raise ValueError(f"{_BUBBLE_FAMILY} elements are quadratic (degree 2), not degree {degree}.")
+    if cell not in (basix.CellType.triangle, basix.CellType.tetrahedron):
+        raise ValueError(f"{_BUBBLE_FAMILY} elements are defined on triangles and tetrahedra, not on {cell.name}.")
+    tdim = len(basix.topology(cell)) - 1
+    superdegree = tdim + 1  # degree of the cell bubble
+    quadratic = basix.create_element(basix.ElementFamily.P, cell, 2, LagrangeVariant.bernstein)
+    vertices = basix.geometry(cell)
+    topology = basix.topology(cell)
+    bubble_entities = ([(2, face) for face in range(len(topology[2]))] if tdim == 3 else []) + [(tdim, 0)]
+
+    # The span: degree 2 and the bubbles, in the orthonormal (Legendre) polynomials of the cell, by exact quadrature.
+    points, weights = basix.make_quadrature(cell, 2 * superdegree)
+    orthonormal = basix.tabulate_polynomials(basix.PolynomialType.legendre, cell, superdegree, points)
+    barycentric = np.column_stack([1.0 - points.sum(axis=1), points])
+    bubbles = [np.prod(barycentric[:, topology[dim][entity]], axis=1) for dim, entity in bubble_entities]
+    wcoeffs = np.vstack([
+        basix.polynomials.reshape_coefficients(basix.PolynomialType.legendre, cell, quadratic.wcoeffs, 1, 2, superdegree),
+        np.array([orthonormal @ (weights * bubble) for bubble in bubbles]),
+    ])
+
+    x = [list(entity_points) for entity_points in quadratic.x]
+    M = [list(entity_matrices) for entity_matrices in quadratic.M]
+    for dim, entity in bubble_entities:
+        x[dim][entity] = vertices[topology[dim][entity]].mean(axis=0, keepdims=True)
+        M[dim][entity] = np.ones((1, 1, 1, 1))
+    return custom_element(cell, [], wcoeffs, x, M, 0, basix.MapType.identity, basix.SobolevSpace.H1, False, 2,
+                          superdegree)

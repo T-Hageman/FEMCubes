@@ -44,10 +44,11 @@ class PorePressure(BaseModel):
 
     * ``pw``: pore pressure :math:`p_w`, CG of order ``Field_Orders["pw"]``,
       solved in step ``Solution_Steps["pw"]``; ``pwOld`` holds :math:`p_{w,n}`.
-    * ``u``, ``uOld``: displacement and its committed value, vector CG of
-      order ``Field_Orders["u"]``. Also registered here, but they must be
-      solved and committed by the solid model (``commit`` of this model
-      does not update ``uOld``).
+    * ``u``, ``uOld``: displacement and its committed value, vector fields
+      of order ``Field_Orders["u"]`` and family ``Field_Families["u"]``
+      (``"CG"``, the default, or ``"CG_Bubble"``, as the solid model). Also
+      registered here, but they must be solved and committed by the solid
+      model (``commit`` of this model does not update ``uOld``).
     * ``poros``: porosity :math:`n`, DG of order ``Field_Orders["pw"]``.
       Set to ``Initial_Porosity`` at initialization if given, otherwise it
       keeps the value set by another model or user code (zero by default).
@@ -152,6 +153,7 @@ class PorePressure(BaseModel):
         class Params(ParamsTemplate):
             dim = 2                                # REQUIRED: 2 or 3
             Field_Orders = {"u": 2, "pw": 1}       # REQUIRED: orders of u and pw
+            Field_Families = {"u": "CG"}           # OPTIONAL (default "CG"): family of u, "CG" or "CG_Bubble" (order 2)
             Solution_Steps = {"u": 0, "pw": 0}     # REQUIRED: steps of u and pw (equal: monolithic)
             gravity = -9.81                        # REQUIRED: acceleration along the last axis (m/s^2)
             Materials = {
@@ -191,8 +193,9 @@ class PorePressure(BaseModel):
     def __init__(self, name, params: ParamsTemplate, mesh: Mesh):
         super().__init__(name, params, mesh)
         
-        mesh.Add_Vector_Field("u", "Displacement [m]", "CG", params.Field_Orders["u"], params.dim, domain=self.domain)
-        mesh.Add_Vector_Field("uOld", "Old Displacement [m]", "CG", params.Field_Orders["u"], params.dim, domain=self.domain)
+        family = mesh.Get_Field_Family("u", ("CG", "CG_Bubble"))
+        mesh.Add_Vector_Field("u", "Displacement [m]", family, params.Field_Orders["u"], params.dim, domain=self.domain)
+        mesh.Add_Vector_Field("uOld", "Old Displacement [m]", family, params.Field_Orders["u"], params.dim, domain=self.domain)
 
         mesh.Add_Field("pw", "Pore Pressure [Pa]", "CG", params.Field_Orders["pw"], domain=self.domain)
         mesh.Add_Field("pwOld", "Old Pore Pressure [Pa]", "CG", params.Field_Orders["pw"], domain=self.domain)

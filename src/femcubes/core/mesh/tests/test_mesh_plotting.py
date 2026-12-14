@@ -2923,3 +2923,15 @@ def test_line_grids_are_detected_for_thick_interface_field_plots():
 
     assert _MeshPlotting._is_line_grid(lines)
     assert not _MeshPlotting._is_line_grid(triangle)
+
+
+class TestPlotsDue:
+    def test_plots_are_due_by_default_and_follow_set_plots_due(self, mesh_for_plotting):
+        assert mesh_for_plotting.plots_due is True
+        mesh_for_plotting.Set_Plots_Due(False)
+        assert mesh_for_plotting.plots_due is False
+
+    @pytest.mark.parametrize("value", [0, 1, None, "yes"])
+    def test_set_plots_due_rejects_non_bool(self, mesh_for_plotting, value):
+        with pytest.raises(TypeError, match="Set_Plots_Due"):
+            mesh_for_plotting.Set_Plots_Due(value)

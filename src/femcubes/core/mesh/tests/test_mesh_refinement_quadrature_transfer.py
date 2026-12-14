@@ -171,6 +171,121 @@ def test_nonrepresentable_quadratic_samples_remain_finite_and_bounded(refinement
     assert complete.diagnostics["quadratic_ip"].reconstruction_degree == 1
 
 
+def _set_cell_spikes(field):
+    """One sample of each cell 1 and the others 0, in every component, and the reverse in every other cell: the
+    reconstruction under- and overshoots [0, 1]."""
+    dofmap = field.function_space.dofmap
+    values = field.x.array.reshape(-1, dofmap.index_map_bs)
+    values[:] = 0.0
+    values[dofmap.list[:, 0]] = 1.0
+    values[dofmap.list[1::2]] = 1.0 - values[dofmap.list[1::2]]
+    field.x.scatter_forward()
+
+
+def _cell_samples(field, cells):
+    """Return the samples of ``cells`` as (cell, point, component)."""
+    value_size = field.function_space.dofmap.index_map_bs
+    return field.x.array.reshape(-1, value_size)[field.function_space.dofmap.list[cells]]
+
+
+def _split_and_unchanged_cells(snapshot, artifacts):
+    from femcubes.core.mesh.refinement.transfer import _create_refinement_transfer_plan
+
+    plan = _create_refinement_transfer_plan(snapshot.source_mesh, artifacts)
+    return plan.split_cells, plan.unchanged_cells, plan.parent_cells
+
+
+@pytest.mark.parametrize("value_shape", [(), (6, 1)])
+@pytest.mark.parametrize(
+    "limits",
+    [{"lower_bound": 0.0}, {"upper_bound": 1.0}, {"lower_bound": 0.0, "upper_bound": 1.0},
+     {"lower_bound": 1.0e-3, "upper_bound": 1.0}],
+    ids=["lower", "upper", "both", "positive_lower"],
+)
+def test_a_declared_admissible_range_clips_the_values_of_split_children(refinement_mesh, capsys, value_shape, limits):
+    unbounded = refinement_mesh.Add_Quadrature_Field("unbounded", "Unbounded", value_shape)
+    bounded = refinement_mesh.Add_Quadrature_Field("bounded", "Bounded", value_shape, **limits)
+    for field in (unbounded, bounded):
+        _set_cell_spikes(field)
+
+    snapshot, artifacts, _, complete = _transfer_registered_fields(refinement_mesh)
+
+    split, unchanged, parents = _split_and_unchanged_cells(snapshot, artifacts)
+    computed = _cell_samples(complete.fields["unbounded"], split)
+    clipped = _cell_samples(complete.fields["bounded"], split)
+    lower, upper = limits.get("lower_bound"), limits.get("upper_bound")
+    assert (lower is None or np.any(computed < lower)) and (upper is None or np.any(computed > upper))
+    np.testing.assert_array_equal(clipped, np.clip(computed, lower, upper))
+    # Values of unchanged cells are copied, not clipped (the zeros stay below a positive lower bound)
+    np.testing.assert_array_equal(_cell_samples(complete.fields["bounded"], unchanged),
+                                  _cell_samples(snapshot.fields["bounded"], parents[unchanged]))
+    changed = int(np.count_nonzero(clipped != computed))
+    assert changed > 0
+    assert complete.diagnostics["bounded"].global_clipped_values == changed
+    assert complete.diagnostics["unbounded"].global_clipped_values is None
+    output = capsys.readouterr().out
+    assert f"Refinement transfer of 'bounded': clipped {changed} of {computed.size} values" in output
+    assert "'unbounded'" not in output
+
+
+def test_fields_without_an_admissible_range_are_transferred_unchanged(refinement_mesh, capsys):
+    # An unbounded field, the same field with a range that is never reached, and the reconstruction itself agree bit
+    # for bit; nothing is printed.
+    expression = lambda x: np.maximum(0.0, x[0] - 0.9) ** 0.5  # noqa: E731 - kink inside the refined cells
+    for name, limits in (("steep", {}), ("steep_wide", {"lower_bound": -1.0e9, "upper_bound": 1.0e9})):
+        refinement_mesh.Add_Quadrature_Field(name, name, (), **limits).interpolate(expression)
+
+    snapshot, artifacts, _, complete = _transfer_registered_fields(refinement_mesh)
+
+    np.testing.assert_array_equal(complete.fields["steep_wide"].x.array, complete.fields["steep"].x.array)
+    split, _, _ = _split_and_unchanged_cells(snapshot, artifacts)
+    assert np.min(_cell_samples(complete.fields["steep"], split)) < 0.0
+    assert complete.diagnostics["steep_wide"].global_clipped_values == 0
+    assert complete.diagnostics["steep"].global_clipped_values is None
+    assert "Refinement transfer" not in capsys.readouterr().out
+
+
+def test_a_noop_refinement_copies_a_bounded_field_without_clipping(refinement_mesh):
+    field = refinement_mesh.Add_Quadrature_Field("bounded", "Bounded", (), lower_bound=0.5)
+    _set_cell_spikes(field)
+    snapshot = snapshot_registered_fields(refinement_mesh)
+    mesh = refinement_mesh.mesh
+    tdim = mesh.topology.dim
+    cells = np.arange(mesh.topology.index_map(tdim).size_local, dtype=np.int32)
+    unmarked = np.zeros(cells.size, dtype=bool)
+    indicator = CellIndicatorResult(cells=cells, values=unmarked.astype(float), diameters=mesh.h(tdim, cells),
+                                    threshold_mask=unmarked.copy(), size_mask=np.ones(cells.size, dtype=bool),
+                                    marked_mask=unmarked.copy())
+    artifacts = refine_mesh_topology(mesh, expand_refinement_buffer(refinement_mesh, indicator, 0, target_h=0.1))
+    assert not artifacts.report.occurred
+
+    complete = transfer_quadrature_fields(snapshot, artifacts, transfer_standard_fields(snapshot, artifacts))
+
+    np.testing.assert_array_equal(complete.fields["bounded"].x.array, field.x.array)
+    assert complete.diagnostics["bounded"].global_clipped_values == 0
+
+
+def test_repeated_refinement_keeps_a_bounded_field_in_its_range(refinement_mesh):
+    from femcubes.core.mesh.refinement import FieldThresholdIndicatorConfig, RefinementConfig
+
+    indicator = refinement_mesh.Add_Field("indicator", "Indicator", "DG", 0)
+    indicator.interpolate(lambda x: (np.abs(x[0] - 1.0) < 0.4).astype(float))
+    for name, limits in (("unbounded", {}), ("bounded", {"lower_bound": 0.0, "upper_bound": 1.0})):
+        _set_cell_spikes(refinement_mesh.Add_Quadrature_Field(name, name, (), **limits))
+    config = RefinementConfig(enabled=True, indicator=FieldThresholdIndicatorConfig(field="indicator", threshold=0.5),
+                              target_h=0.01, buffer_layers=1)
+
+    # One transaction per level, as with max_levels_per_step > 1: each level clips its own children
+    for _level in range(3):
+        assert refinement_mesh.Refine_From_Indicator(config).installed
+
+    unbounded, bounded = (refinement_mesh.fields[name].x.array for name in ("unbounded", "bounded"))
+    assert np.min(unbounded) < 0.0 and np.max(unbounded) > 1.0
+    assert np.min(bounded) >= 0.0 and np.max(bounded) <= 1.0
+    definition = refinement_mesh.field_definitions["bounded"]
+    assert (definition.lower_bound, definition.upper_bound) == (0.0, 1.0)
+
+
 @pytest.mark.parametrize("second_shape", [(), (6, 1), (6, 6)])
 def test_multiple_quadrature_fields_reuse_reconstruction_without_point_search(
     refinement_mesh,

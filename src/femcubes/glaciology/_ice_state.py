@@ -13,9 +13,7 @@ import numpy as np
 from mpi4py import MPI
 
 from femcubes.glaciology.ice_material import IceMaterial
-
-#: Relative tolerance of the r2_2L_PSD bound f_t <= sqrt(2/3) f_s (as in the C++ kernel).
-_PSD_BOUND_TOLERANCE = 1.0e-12
+from femcubes.solids._principal_cve import within_opening_bound
 
 
 def add_ice_state_fields(params, mesh, domain: str) -> None:
@@ -29,13 +27,13 @@ def add_ice_state_fields(params, mesh, domain: str) -> None:
 
 def admissible_tensile_strength(f_t, failure_type: str, f_s: float) -> np.ndarray:
     """PRIVATE: whether each tensile strength is finite, positive and within the bound of the
-    failure type: f_t <= sqrt(2/3) f_s for "r2_2L_PSD", f_t < f_s for "r2_2L" and "r2_2L_DP"."""
+    failure type: f_t <= sqrt(2/3) f_s for "r2_opening", f_t < f_s for "r2_voldev" and "r2_voldev_DP"."""
     f_t = np.asarray(f_t, dtype=float)
     with np.errstate(invalid="ignore"):
         ok = np.isfinite(f_t) & (f_t > 0.0)
-        if failure_type == "r2_2L_PSD":
-            ok &= (f_t / f_s) ** 2 <= (2.0 / 3.0) * (1.0 + _PSD_BOUND_TOLERANCE)
-        elif failure_type in ("r2_2L", "r2_2L_DP"):
+        if failure_type == "r2_opening":
+            ok &= within_opening_bound(f_t, f_s)
+        elif failure_type in ("r2_voldev", "r2_voldev_DP"):
             ok &= f_t < f_s
     return ok
 
@@ -88,8 +86,8 @@ def check_ice_state(mesh, domain: str, label: str, *, positive=None, tensile_str
     if tensile_strength is not None and bad[-1]:
         _, failure_type, f_s = tensile_strength
         low, high = ranges[-1]
-        bound = {"r2_2L_PSD": f" and at most sqrt(2/3) f_s = {math.sqrt(2.0 / 3.0) * f_s:.4g} Pa",
-                 "r2_2L": f" and below f_s = {f_s:.4g} Pa", "r2_2L_DP": f" and below f_s = {f_s:.4g} Pa"}
+        bound = {"r2_opening": f" and at most sqrt(2/3) f_s = {math.sqrt(2.0 / 3.0) * f_s:.4g} Pa",
+                 "r2_voldev": f" and below f_s = {f_s:.4g} Pa", "r2_voldev_DP": f" and below f_s = {f_s:.4g} Pa"}
         problems.append(f"the tensile strength f_t must be finite, positive{bound.get(failure_type, '')} "
                         f"for FailureType {failure_type!r} (found {low:.4g} to {high:.4g} Pa)")
     if problems:

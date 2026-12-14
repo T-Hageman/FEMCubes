@@ -32,6 +32,7 @@ carries the radius weight.
    solids/cohesive_viscoelastic
    solids/cohesive_viscoelastic_kernel
    solids/failure_surface_plot
+   solids/failure_surfaces
    solids/phase_field
    solids/no_phase_field
    solids/viscoelastic
@@ -63,7 +64,8 @@ problem is solved and in whether creep is included:
   :cite:t:`Hageman2026b`.
 
 :func:`~femcubes.solids.failure_surface_plot.plot_FailureSurface` plots
-the strength surface of a material.
+the strength surface of a material; :doc:`solids/failure_surfaces` shows the
+surfaces of all failure types.
 
 .. _solids-split-consistency:
 
@@ -111,8 +113,8 @@ phase-field models of crevasses need when the phase field degrades the
 elastic energy :cite:p:`Sun2021,Clayton2022,Clayton2025,Hageman2026`. Which
 compressive stress states fully damaged material still carries follows from
 the failure type: only hydrostatic compression for the two-multiplier
-criterion ``r2_2L``, and every stress state without a tensile principal
-stress for the opening-only criterion ``r2_2L_PSD``, which therefore suits
+criterion ``r2_voldev``, and every stress state without a tensile principal
+stress for the opening-only criterion ``r2_opening``, which therefore suits
 problems in which damaged material is loaded in compression
 :cite:p:`Hageman2026CMAME`.
 
@@ -187,7 +189,7 @@ strain with its out-of-plane components). For the energy options
   .. math::
 
      \Psi = \frac{G_c}{4\ell}(S-1)\ \ \text{(AT2, HO-AT2)},\qquad
-     \Psi = \frac{3G_c}{16\ell}\,S\ \ \text{(AT1, HO-AT1)},
+     \Psi = \frac{G_c}{2c_w\ell}\,S\ \ \text{(AT1, HO-AT1; } c_w = 8/3 \text{ and } 2.5655\text{)},
 
   selected by ``PF_formulation``. ``LinearElastic`` and
   ``SplitLinearElastic`` clip the AT2 value at zero,

@@ -93,6 +93,10 @@ set(CVE_SRC ${CMAKE_CURRENT_SOURCE_DIR}/cohesive_viscoelastic)
 pybind11_add_module(_cohesive_viscoelastic_kernels_cpp
     ${CVE_SRC}/cohesive_viscoelastic_kernels_internal.cpp
     ${CVE_SRC}/cohesive_viscoelastic_kernels_pybind.cpp
+    ${CVE_SRC}/reduced_cve.cpp
+    ${CVE_SRC}/reduced_cve_pybind.cpp
+    ${CVE_SRC}/principal_cve.cpp
+    ${CVE_SRC}/principal_cve_pybind.cpp
 )
 
 target_include_directories(_cohesive_viscoelastic_kernels_cpp PRIVATE

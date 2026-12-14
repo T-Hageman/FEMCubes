@@ -26,6 +26,9 @@ class No_PhaseField(BaseModel):
 
     * ``phasefield``: read and constrained; provided by :doc:`phase_field`,
       scalar CG (DG raises an error). The model defines no fields.
+    * ``LMultiplier_PF``: the multiplier of the augmented-Lagrangian
+      irreversibility of :doc:`phase_field` (``Irreversible_Method="AL"``),
+      constrained in the same way when it is solved.
 
     .. rubric:: Weak form
 
@@ -41,6 +44,13 @@ class No_PhaseField(BaseModel):
       increments, the prescribed increment is the current value of
       :math:`\phi` at these DOFs, which also clears damage that was present
       before the model became active.
+    * The same condition on ``LMultiplier_PF`` when the phase field uses the
+      augmented Lagrangian. Where :math:`\phi` is held, the multiplier
+      equation of :doc:`phase_field` reduces to
+      :math:`\langle\hat\lambda\rangle_- - \hat\lambda = 0`, which every
+      :math:`\hat\lambda\le0` satisfies and whose tangent vanishes on the
+      active set; left free, the multiplier is undetermined there and its
+      active set can cycle without converging.
     * No state variables or outputs.
 
     Example model settings
@@ -78,13 +88,13 @@ class No_PhaseField(BaseModel):
         return None
 
     def get_bcs_for_field(self, field_name: str):
-        """Return incremental zero Dirichlet conditions for ``phasefield``."""
-        if field_name != "phasefield":
+        """Return incremental zero Dirichlet conditions for ``phasefield`` and its multiplier ``LMultiplier_PF``."""
+        if field_name not in ("phasefield", "LMultiplier_PF"):
             return None
 
         if self.mesh.Is_DG_Field(field_name):
             raise ValueError(
-                "Solid:No_PhaseField requires the 'phasefield' field to use a "
+                f"Solid:No_PhaseField requires the '{field_name}' field to use a "
                 "continuous CG function space."
             )
 
@@ -93,11 +103,11 @@ class No_PhaseField(BaseModel):
             function_space, sub_index = self.mesh.Get_Field_Space_For_BC(field_name)
         except (KeyError, ValueError) as exc:
             raise ValueError(
-                "Solid:No_PhaseField requires a registered 'phasefield' field."
+                f"Solid:No_PhaseField requires a registered '{field_name}' field."
             ) from exc
 
         if resolved.comp_count != 1:
-            raise ValueError("Solid:No_PhaseField requires a scalar 'phasefield' field.")
+            raise ValueError(f"Solid:No_PhaseField requires a scalar '{field_name}' field.")
 
         domain_dofs = self._domain_dofs(field_name)
         if sub_index is None:

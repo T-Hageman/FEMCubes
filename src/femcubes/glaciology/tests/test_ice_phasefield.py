@@ -8,6 +8,7 @@ from dolfinx import fem
 from femcubes.core.params_template import ParamsTemplate
 from femcubes.core.mesh.mesh import Mesh
 from femcubes.core.physics.physics import Physics
+from femcubes.core.utils.maths_utils import crack_density_constant
 from femcubes.glaciology.ice_phasefield import IcePhaseField
 from femcubes.solids.phase_field import PhaseField
 
@@ -50,7 +51,7 @@ def _build_params(pf_formulation="AT2"):
 
 @pytest.mark.parametrize(
     ("pf_formulation", "gc_factor"),
-    [("AT1", 8.0 / 3.0), ("AT2", None), ("HO-AT1", 8.0 / 3.0), ("HO-AT2", 256.0 / 27.0)],
+    [("AT1", 8.0 / 3.0), ("AT2", None), ("HO-AT1", crack_density_constant("HO-AT1")), ("HO-AT2", 256.0 / 27.0)],
 )
 def test_ice_phasefield_uses_local_ice_fracture_toughness_and_base_behavior(
     pf_formulation, gc_factor

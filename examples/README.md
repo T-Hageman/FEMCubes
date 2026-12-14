@@ -28,15 +28,16 @@ from Python.
 |---|---|---|
 | `fracture/cohesive_phasefield.py` | `full_plate`, `single_edge_notched`, `dynamic` | cohesive phase-field fracture with a strength surface; adaptive refinement; dynamic branching |
 | `fracture/viscoelastic_fracture.py` | -- | creep and cohesive fracture of an ice plate with a hole (paper benchmark); options `--rate`, `--gc`, `--ell` |
+| `fracture/torsion_cylinder.py` | -- | 3-D dynamic fracture of a slotted cylinder in torsion (helical crack); failure type `r2_crack_frame`; long-running: about 4.3 hours on 30 MPI ranks, 52 GB |
 | `fracture/multidomain_tensile_bar.py` | -- | models acting on subdomains; phase field only in the notched centre |
 
 ## Glaciology
 
 | Script | Cases | Shows |
 |---|---|---|
-| `glaciology/ice_cliffs.py` | `le_cohesive`, `ve_cohesive`, `le_split`, `ve_split`, `stokes`, `glen` | crevasses at a grounded cliff as the water in front of it is lowered (the ice-cliff case of the cohesive viscoelastic paper, smaller), six rheologies; options `--ell`, `--water-end`, `--base`, `--friction` |
+| `glaciology/ice_cliffs.py` | `le_cohesive`, `ve_cohesive`, `le_split`, `ve_split`, `stokes`, `glen` | crevasses at a grounded cliff as the water in front of it is lowered (the ice-cliff case of the cohesive viscoelastic paper, smaller), six rheologies; options `--water-end`, `--base`, `--friction` |
 | `glaciology/shallow_ice.py` | `slope`, `flat` | shallow-ice/shallow-shelf flow with a level-set ice margin |
-| `glaciology/tensile_ice.py` | `stokes`, `glen`, `le`, `ve`, `le_cohesive`, `ve_cohesive` | tension of a notched ice block with six rheologies; options `--ell`, `--n-notches` |
+| `glaciology/tensile_ice.py` | `ve`, `le`, `ve_cohesive`, `le_cohesive` | tension of a notched ice block, elastic or viscoelastic, with standard and cohesive phase-field fracture; options `--rate`, `--n-notches` |
 
 ## Electrochemistry
 

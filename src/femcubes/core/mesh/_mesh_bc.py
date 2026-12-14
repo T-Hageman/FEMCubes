@@ -7,7 +7,6 @@ from typing import Any
 
 import numpy as np
 from dolfinx import fem, mesh as dmesh
-import ufl
 from ._mesh_base import WeightedMeasure
 
 
@@ -116,7 +115,8 @@ class _MeshBC:
     def get_Boundary_Integrator(self):
         """Return the current exterior-facet integration measure.
 
-        The helper constructs ``ufl.Measure("ds", ...)`` against the
+        The helper constructs the measure ``"ds"`` (with the mesh's
+        quadrature rule, see :attr:`quadrature_degree`) against the
         current mesh instance and facet tags. If the same mesh and facet
         tags are requested repeatedly, the previously constructed measure
         is returned. If either object changes, the cached measure is
@@ -131,13 +131,10 @@ class _MeshBC:
             getattr(self, "remesh_epoch", 0),
             id(self.mesh),
             id(self.facet_tags),
+            self.quadrature_degree,
         )
         if self._boundary_integrator_cache_key != cache_key:
-            self._boundary_integrator = ufl.Measure(
-                "ds",
-                domain=self.mesh,
-                subdomain_data=self._exterior_facet_tags(),
-            )
+            self._boundary_integrator = self.Get_Measure("ds", subdomain_data=self._exterior_facet_tags())
             self._boundary_integrator_cache_key = cache_key
 
         if self.axisymmetric:

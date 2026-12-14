@@ -35,7 +35,9 @@ class ExternalForce(BaseModel):
 
     with :math:`\bar{t}` = ``value``. The term is assembled while
     :math:`t \geq t_\mathrm{min}` and :math:`t + \Delta t \leq t_\mathrm{max}`
-    (:math:`t` the start of the step). It adds nothing to the Jacobian.
+    (:math:`t` the start of the step; both limits are compared with a
+    tolerance of :math:`10^{-6}\,\Delta t`, see :doc:`prescribed_value`). It
+    adds nothing to the Jacobian.
 
     .. rubric:: Outside the weak form
 

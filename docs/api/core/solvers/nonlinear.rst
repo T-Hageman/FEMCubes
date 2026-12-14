@@ -5,10 +5,10 @@ Within one time increment, :class:`~femcubes.core.solvers.step_solver.StepSolver
 solves the nonlinear equations of all fields at the new time level. The fields
 are grouped into staggered steps, which are solved one after another and, when
 they are coupled, repeated over several passes. Each step is solved by one of
-four nonlinear methods, chosen per step: Newton's method with a backtracking
-line search, a Newton trust-region method, a Newton continuation method for
-solves that stall, and limited-memory BFGS. All methods share the same
-residual norm, convergence tests and failure handling, described first.
+four nonlinear methods, chosen per step: Newton's method with a line search,
+a Newton trust-region method, a Newton continuation method for solves that
+stall, and limited-memory BFGS. All methods share the same residual norm,
+convergence tests, line searches and failure handling, described first.
 
 ``StepSolver`` updates the fields in place; it neither advances the time nor
 commits history variables, which is the task of
@@ -97,9 +97,14 @@ The convergence test follows every update, so each inner solve performs at
 least one linear solve, also when its residual already satisfies the
 tolerance. ``max_it`` (default 100) limits the iterations of one inner solve,
 that is, of one step in one pass. A solve that reaches ``max_it`` without
-converging raises a ``RuntimeError``, as does a solve whose relative residual
-exceeds ``1e4`` after its first iteration (divergence), or whose assembled
-force vector or tangent contains non-finite values. ``TimeSolver`` catches
+converging raises a ``RuntimeError``, as does a solve whose RMS residual
+grows to more than ``1e4`` times its value at the first iteration of the same
+solve (divergence), or whose assembled force vector or tangent contains
+non-finite values. Divergence is judged within each solve, not against the
+reference residual of ``rel_tol``: that reference comes from the first pass,
+in which a step may have had almost nothing to solve (a phase field before any
+driving force, with a residual at round-off), so that any later pass of the
+step would otherwise count as diverging. ``TimeSolver`` catches
 these errors and repeats the increment with a smaller time step (see
 :doc:`time_stepping`).
 
@@ -124,10 +129,11 @@ and unknown step numbers or method names are rejected:
    Solution_Steps = {"u": 0, "phasefield": 1}
    Step_Solvers = {0: "NewtonTrustRegion", 1: "Newton"}
 
-``line_search = False`` turns the line search off for every method: Newton and
-l-BFGS then take the full step, and both Newton variants fall back to
-full-step Newton. The linear systems of all methods are solved by the backend
-selected with ``Linear_Solver`` (see :doc:`linear`).
+The line search of each step is selected with ``Step_Line_Searches`` (see
+`Line searches`_). ``line_search = False`` turns the line search off for every
+method: Newton and l-BFGS then take the full step, and both Newton variants
+fall back to full-step Newton. The linear systems of all methods are solved by
+the backend selected with ``Linear_Solver`` (see :doc:`linear`).
 
 Newton's method and its line search
 -----------------------------------
@@ -135,16 +141,169 @@ Newton's method and its line search
 The default method is Newton--Raphson: every iteration assembles the
 consistent tangent ``K`` and the residual ``F``, solves ``K du = -F``, and
 updates the fields. With ``line_search = True`` (the default), the update is
-damped by a backtracking line search on the merit function
-``0.5 ||F||2**2`` :cite:p:`Nocedal2006`. The search starts from the full
-Newton step, ``alpha = 1``, and halves ``alpha`` until the merit decreases,
-down to the lower limit ``line_search_lims[0]`` (default ``[0.01, 1.0]``); the
-upper limit is used only by l-BFGS. The first decreasing trial is accepted.
-If no trial decreases the merit, the trial with the smallest merit is kept, or
-the smallest step when no trial improves on the starting point. Every trial
-costs one residual assembly, so the lower limit also bounds the cost of an
-iteration: the default of 0.01 allows up to seven trials, a limit of 0.1 up to
-four.
+damped by the line search of the step: by default ``"Backtracking"`` on the
+merit function ``0.5 ||F||2**2``, which halves the step from the full Newton
+step until the merit decreases; ``"Exact"``, ``"Wolfe"`` and ``"None"`` can be
+selected per step (see `Line searches`_).
+
+In a step with a path-following load (:doc:`../../boundary/path_following_control`),
+each iteration ends with one more update: after the update and its line search,
+both at a fixed load, the model sets its load increment from its control
+equation, using the response to a unit load change from a second solve with the
+factorized tangent of the iteration, and the fields move along that response.
+As the line search acts at a fixed load, every line search applies. Steps
+without such a model are not affected.
+
+Line searches
+-------------
+
+The step length of every nonlinear update comes from one of a small set of
+line searches, shared by all methods. The search of a step is chosen with
+``Step_Line_Searches``, a dictionary keyed by step number like
+``Step_Solvers``; an entry is the name of a search or a dictionary with the
+name under ``"Type"`` and options of that search:
+
+.. code-block:: python
+
+   Solution_Steps = {"u": 0, "phasefield": 1, "muH": 2}
+   Step_Line_Searches = {0: "Exact",
+                         1: "None",
+                         2: {"Type": "Backtracking", "Limits": [0.1, 1.0]}}
+
+Steps that are not listed use the search of their method with its default
+options (see the table below), so that input files without
+``Step_Line_Searches`` behave as before. ``line_search = False`` turns every
+search off, and listing a search other than ``"None"`` together with it is
+rejected. ``line_search_lims = [alpha_min, alpha_max]`` (default
+``[0.01, 1.0]``) gives the default limits of the step length of every search
+that uses them.
+
+``"Backtracking"``
+   The default of Newton's method. The search starts from the full step,
+   ``alpha = 1``, and halves ``alpha`` until the merit ``0.5 ||F||2**2``
+   decreases, down to ``alpha_min``. It halves the step as the method of
+   :cite:t:`Armijo1966` does, but accepts the first trial whose merit is below
+   ``(1 - 1e-12)`` times its starting value: a simple decrease, not Armijo's
+   sufficient-decrease condition. If no trial decreases the merit, the trial
+   with the smallest merit is kept, or the smallest step when no trial
+   improves on the starting point. Every trial costs one residual assembly, so
+   ``alpha_min`` also bounds the cost of an iteration: 0.01 allows up to seven
+   trials, 0.1 up to four. ``alpha_max`` is not used. An exact Newton update is
+   always a descent direction of this merit, for any tangent
+   :cite:p:`Nocedal2006`.
+
+``"Exact"``
+   The exact line search of :cite:t:`Heinzmann2026` (their Algorithm 2): the
+   step length that minimizes the energy along the direction, found as the
+   root of the directional derivative ``psi(alpha) = F(x + alpha p) . p`` by
+   bisection in ``(0, alpha_max]``. If ``psi(alpha_max) <= 0`` (no sign
+   change) or ``abs(psi(alpha_max)) <= Tolerance * abs(psi(0))``, the step
+   ``alpha_max`` is taken; otherwise the bracket of the sign change is halved
+   until ``abs(psi) <= Tolerance * abs(psi(0))`` or it is narrower than
+   ``alpha_min``, and then its left end (``psi < 0``) is taken, or its right
+   end when the left end is still 0. A trial whose residual is not finite (for
+   example a material point that fails at a long step) counts as beyond the
+   minimum. This needs at most ``1 + log2(alpha_max / alpha_min)`` residual
+   assemblies with a sign change, eight with the default limits; a well-behaved
+   step needs one. The search assumes that the residual of the step is the
+   gradient of an energy that is convex along the direction, as in the
+   mechanical subproblem of phase-field fracture: Newton's method with this
+   search then converges globally for strictly convex, coercive energies
+   (:cite:t:`Heinzmann2026`, Proposition 2). An update that is not a descent
+   direction of the energy (``psi(0) >= 0``, for example with a nonsymmetric
+   or indefinite tangent) is searched with the default search of the method
+   instead. Unlike the published algorithm, the relative tolerance replaces an
+   absolute one and is also tested at ``alpha_max`` (so that a round-off
+   ``psi`` near convergence keeps the full step), non-finite trials shorten the
+   bracket instead of ending the search, and Dirichlet rows are treated as
+   below.
+
+   *Dirichlet rows.* In the first iteration of an increment with a changing
+   prescribed value (a ``Boundary:PrescribedValue`` or ``PrescribedRate`` of
+   the step), the Dirichlet rows of the residual hold the mismatch ``g`` of the
+   incremental condition and the other rows are lifted with the tangent at the
+   current state, so that ``F . p`` mixes ``g`` with the energy and is not the
+   derivative of the incremental energy. The exact search therefore applies the
+   pending increment in full first and searches along the direction with its
+   Dirichlet entries set to zero: every trial then satisfies the Dirichlet
+   conditions, nothing is lifted, and ``psi`` is exactly the derivative of the
+   incremental energy along an admissible line. This costs one residual
+   assembly in such iterations. l-BFGS forms its correction pair from the step
+   actually taken. ``"Backtracking"`` and ``"Wolfe"`` keep using all rows.
+
+``"Wolfe"``
+   The default of l-BFGS. A safeguarded secant search on the directional
+   derivative ``psi(alpha) = F(x + alpha p) . p`` inside a sign-changing
+   bracket, between ``alpha_min`` and ``alpha_max`` (it doubles the step up to
+   ``alpha_max`` while no bracket is found). A trial is accepted when it
+   satisfies the curvature condition of the strong Wolfe conditions
+   :cite:p:`Wolfe1969,Nocedal2006`,
+   ``abs(psi(alpha)) <= Tolerance * abs(psi(0))``, has positive curvature
+   ``alpha (psi(alpha) - psi(0)) > 0``, and its force-vector L2 norm is at
+   most ``Max_Residual_Growth`` times that at the start; there is no
+   sufficient-decrease condition, as no energy is evaluated. If the upper
+   bound does not meet the tolerance, it is accepted only when it reduces the
+   force-vector L2 norm; otherwise the search backtracks on that norm. Without
+   an acceptable trial it keeps the positive-curvature trial with the smallest
+   force-vector norm, else the trial with the smallest norm below the starting
+   one, else ``alpha_min``. The quantity ``psi`` is the derivative of an energy
+   along the direction only when the residual of the step is the gradient of
+   one (a symmetric tangent). With Newton's method, an update that is not a
+   descent direction of that energy (``psi(0) >= 0``) is searched with
+   ``"Backtracking"`` instead.
+
+``"None"``
+   The full step: ``alpha = 1``, with the update limits of Newton's method.
+
+====================  ===========================  ==========================================================
+search                option                       meaning (default)
+====================  ===========================  ==========================================================
+``"Backtracking"``    ``"Limits"``                 ``[alpha_min, alpha_max]``; only ``alpha_min`` is used (``line_search_lims``)
+``"Exact"``           ``"Limits"``                 ``[alpha_min, alpha_max]``: resolution of the bracket and largest step (``line_search_lims``)
+\                     ``"Tolerance"``              relative tolerance on ``psi``, in (0, 1) (1e-2)
+``"Wolfe"``           ``"Limits"``                 ``[alpha_min, alpha_max]`` (``line_search_lims``)
+\                     ``"Tolerance"``              curvature tolerance, in (0, 1) (0.9)
+\                     ``"Max_Trials"``             largest number of trials (20)
+\                     ``"Max_Residual_Growth"``    largest accepted ratio of the force-vector norms (2.0)
+``"None"``            none
+====================  ===========================  ==========================================================
+
+An unknown option, or a search that the method of the step does not offer,
+is rejected with the reason:
+
+========================  ==================  ==================  ==================  ==================
+method                    ``"Backtracking"``  ``"Exact"``         ``"Wolfe"``         ``"None"``
+========================  ==================  ==================  ==================  ==================
+``"Newton"``              default             offered (1)         offered (1)         offered
+``"NewtonTrustRegion"``   rejected (2)        rejected (2)        rejected (2)        offered (3)
+``"NewtonContinuation"``  rejected (2)        rejected (2)        rejected (2)        offered (3)
+``"LBFGS"``               rejected (4)        offered (5)         default             offered
+========================  ==================  ==================  ==================  ==================
+
+1. Not in a step with update limits (``Positive_Fields``, ``Fraction_Fields``
+   or ``Max_Field_Update``): the limited trial path is not a line along which
+   ``psi`` is the derivative, and these limits serve transport problems whose
+   residual is not the gradient of an energy.
+2. The dogleg and its radius control are the globalization of these methods.
+   A line search instead of it is Newton's method with that search (select
+   ``"Newton"``); scaling a dogleg step after its ratio test would invalidate
+   the predicted reduction and the radius update the test is based on.
+3. Full-step Newton, as with ``line_search = False``.
+4. The l-BFGS direction is a descent direction of the energy, which l-BFGS
+   ensures before the search, not of the residual-norm merit; backtracking on
+   that merit would neither guarantee a decrease nor the positive curvature
+   ``s . y > 0`` of the correction pair.
+5. With ``s = alpha p`` and ``y = F(alpha) - F(0)``, ``s . y = alpha
+   (psi(alpha) - psi(0))``: a step that meets the tolerance has
+   ``s . y >= alpha (1 - Tolerance) abs(psi(0)) > 0``; otherwise the pair is
+   positive for a convex energy, and a failing pair is damped or skipped as
+   usual. The stagnation recovery's tighter tolerance applies to ``"Wolfe"``
+   only.
+
+The trust-region methods keep ``"Backtracking"`` internally as the fallback
+of a step without a usable Cauchy direction. ``Solve_Constrained_Step`` (see
+below) does not use ``Step_Line_Searches``: it solves a different system for
+the same step number and keeps its own halving of non-finite updates.
 
 Bounded fields and update caps
 ------------------------------
@@ -153,9 +312,9 @@ Bounded fields and update caps
 such as concentrations and surface coverages. The Newton and Newton
 trust-region solvers take each decrease of such a value in log space, smoothly
 capped (the trust region before its dogleg step; the Newton line search on
-every trial step ``limit(alpha du)``, as the capped full step, scaled, need not
-decrease the residual norm even when the Newton step does): with
-``r = -du / u`` and ``L = -ln(Positive_Update_Factor)``,
+every trial step ``alpha du`` from the starting state, as the limited full
+step, scaled, need not decrease the residual norm even when the Newton step
+does): with ``r = -du / u`` and ``L = -ln(Positive_Update_Factor)``,
 
 .. math::
 
@@ -196,9 +355,13 @@ scaled by ``tanh(m) / m``, with ``m`` the largest change relative to the cap
 over all listed fields and ranks: a damped Newton step that keeps the
 direction (capping the potential alone, while the concentrations take the full
 step, mixes inconsistent updates), and the Newton step itself for small
-changes. It suits potentials entering exponential (Butler--Volmer) rates: a
-burst of current makes the linearized ohmic response overshoot by volts, while
-a cap of 0.2 V changes such a rate by at most about :math:`e^4` per iteration:
+changes. The Newton line search scales every trial step ``alpha du`` by the
+factor of the full step, so that the trial steps shrink with ``alpha`` (scaling
+by the factor of ``alpha du`` itself would leave every trial at about one cap
+when the full step exceeds the cap many times). It suits potentials entering
+exponential (Butler--Volmer) rates: a burst of current makes the linearized
+ohmic response overshoot by volts, while a cap of 0.2 V changes such a rate by
+at most about :math:`e^4` per iteration:
 
 .. code-block:: python
 
@@ -305,9 +468,6 @@ assemblies by residual-only assemblies. It is configured by:
    Solution_Steps = {"u": 0, "phasefield": 1}
    Step_Solvers = {0: "LBFGS", 1: "Newton"}
    LBFGS_History = 10
-   LBFGS_LineSearch_MaxIter = 20
-   LBFGS_LineSearch_Tolerance = 0.9
-   LBFGS_LineSearch_MaxResidualGrowth = 2.0
    LBFGS_StagnationIterations = 5
    LBFGS_RecoveryLineSearchTolerance = 0.1
    LBFGS_PowellDamping = 0.2
@@ -327,8 +487,8 @@ active.  The same refresh occurs after
 ``LBFGS_StagnationIterations`` consecutive iterations fail to improve the
 best RMS force-vector L2 norm.  That refresh occurs at the current iterate:
 it neither rolls the solution back nor clears the limited-memory history.
-``LBFGS_RecoveryLineSearchTolerance`` tightens the directional curvature
-search for the first direction from the refreshed tangent.  Among the
+``LBFGS_RecoveryLineSearchTolerance`` tightens the curvature tolerance of the
+``"Wolfe"`` search for the first direction from the refreshed tangent.  Among the
 positive-curvature trials evaluated by that recovery search, the trial
 with the smallest force-vector L2 norm is retained rather than
 automatically accepting the trial closest to the directional stationary
@@ -346,28 +506,24 @@ tangent and then uses ``-abs(diag(K))^-1 F`` as a last resort.  The
 absolute diagonal supplies a positive displacement/phase-field scale even
 when a softening consistent tangent is indefinite.
 
-With ``line_search`` enabled, l-BFGS uses a safeguarded
-secant search for a point satisfying the strong-Wolfe curvature condition
-``abs(F(x + alpha*p).p) <= tolerance * abs(F(x).p)``, rather than the
-residual backtracking of Newton.  The default
-``tolerance=0.9`` (``LBFGS_LineSearch_Tolerance``) is the usual curvature
-scale :cite:p:`Nocedal2006`; substantially
-smaller values unnecessarily force the search close to a directional
-stationary point and can skip earlier trials with much smaller residuals.
-The search evaluates at most ``LBFGS_LineSearch_MaxIter`` trials, between the
-bounds ``line_search_lims``, and accepts a directionally converged trial only
-when its force-vector L2 norm is at most ``LBFGS_LineSearch_MaxResidualGrowth``
-times that at the start of the search.
-If the upper search bound does not meet the directional tolerance,
-l-BFGS accepts it only when it reduces the force-vector L2 norm; otherwise
-it backtracks.
+With ``line_search`` enabled, l-BFGS uses the ``"Wolfe"`` search of the step
+(see `Line searches`_), with its options from ``Step_Line_Searches``. Its
+default curvature tolerance of 0.9 is the usual one for quasi-Newton
+directions :cite:p:`Nocedal2006`; substantially smaller values unnecessarily
+force the search close to a directional stationary point and can skip earlier
+trials with much smaller residuals. The l-BFGS settings of this search,
+``LBFGS_LineSearch_MaxIter``, ``LBFGS_LineSearch_Tolerance`` and
+``LBFGS_LineSearch_MaxResidualGrowth``, were replaced by its options
+``"Max_Trials"``, ``"Tolerance"`` and ``"Max_Residual_Growth"``; an input that
+still sets them is rejected with this hint.
 
 Early abort of unrecoverable steps
 ----------------------------------
 
 By default a failing step is only handed back to the time-step controller
-once an inner solve exhausts ``max_it``, its relative residual exceeds
-``1e4``, or the assembled force vector becomes non-finite. When a step is far
+once an inner solve exhausts ``max_it``, its residual grows to more than
+``1e4`` times its value at the first iteration of that solve, or the
+assembled force vector becomes non-finite. When a step is far
 too large for the current state, for example at the dynamic nucleation of a
 crack in a structure that stores much more energy than the fracture can
 dissipate, this can cost many expensive passes before ``TimeSolver`` reduces
@@ -384,13 +540,13 @@ indicate an unrecoverable step.
   ``staggered_stagnation_factor`` (default 0.9): abort when no step reduces
   its post-pass residual to below the factor times its previous value for
   that many consecutive passes.
-* ``line_search_nonfinite_abort`` (default 0): abort a Newton solve when the
-  residual backtracking meets a non-finite trial residual and still fails to
-  reduce the merit, for that many consecutive iterations. A non-finite trial
-  alone is not counted; an isolated overshoot that the backtracking recovers
-  from is accepted as usual. ``StepSolver.last_line_search_outcome`` exposes
-  the accepted step length, the number of non-finite trials and whether the
-  merit decreased for the most recent Newton line search.
+* ``line_search_nonfinite_abort`` (default 0): abort a Newton solve when its
+  line search meets a non-finite trial residual and still fails to reduce the
+  merit, for that many consecutive iterations. A non-finite trial alone is not
+  counted; an isolated overshoot that the search recovers from is accepted as
+  usual. ``StepSolver.last_line_search_outcome`` exposes the accepted step
+  length, the number of non-finite trials, whether the merit decreased and the
+  search that produced the step, for the most recent line search.
 
 Each abort raises ``RuntimeError`` from ``Solve_Step``, which ``TimeSolver``
 treats like any other failed solve: the step is reset and ``dt`` reduced by

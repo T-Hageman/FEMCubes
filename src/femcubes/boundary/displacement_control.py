@@ -48,17 +48,23 @@ class DisplacementControl(BaseModel):
     .. rubric:: Outside the weak form
 
     * Global measures, updated after each converged step:
-      ``<name>_F`` :math:`= -\int_{\Gamma_\mathrm{b}} D\,(u - \dot{u}(t+\Delta t))\,\mathrm{d}s`
-      (the penalty force on the body), ``<name>_u`` :math:`= \dot{u}(t+\Delta t)`
-      and ``<name>_ArcLen``
+      ``<name>_F`` :math:`= -\int_{\Gamma_\mathrm{b}} D\,(u - \bar{u})\,\mathrm{d}s`
+      (the penalty force on the body), ``<name>_u`` :math:`= \bar{u}`, both
+      with the target :math:`\bar{u}` of the weak form (zero during a hold
+      phase), and ``<name>_ArcLen``
       :math:`= \sqrt{(F-F_n)^2/F_0^2 + (\bar{u}-\bar{u}_n)^2/\dot{u}^2}`,
-      with :math:`F_0` set from the force and displacement increments of the
-      first committed step. ``commit`` adds ``<name>_F_max``, the force of
+      with :math:`F_0 = |F-F_n|\,|\dot{u}|/|\bar{u}-\bar{u}_n|`, the force
+      increment per unit of loading time, from the first committed step in
+      which both the force and the applied displacement change. Until then
+      (for example during a hold phase), the force term is left out. ``commit`` adds ``<name>_F_max``, the force of
       largest magnitude so far.
-    * With ``F_Cutoff``: once :math:`t+\Delta t > 100\,\Delta t` and
-      :math:`|F/F_\mathrm{max}| <` ``F_Cutoff``, ``end_time`` is reduced to
-      :math:`t + 51\,\Delta t` (50 steps after the end of the current step);
-      it is restored if the force ratio rises above ``F_Cutoff`` again.
+    * With ``F_Cutoff``: once :math:`|F/F_\mathrm{max}| <` ``F_Cutoff``
+      while the load is applied (:math:`t+\Delta t > 0`, or at any time
+      with ``negativeTime``), ``end_time`` is reduced to
+      :math:`t + 51\,\Delta t`, 50 steps of the current size after the end
+      of the current step; it is restored if the force ratio rises above
+      ``F_Cutoff`` again. The check depends only on the force, not on the
+      size of the time step.
     * No Dirichlet conditions.
 
     Example model settings
@@ -114,7 +120,7 @@ class DisplacementControl(BaseModel):
         self.FOld = 0.0
         self.uOld = 0.0
         
-        self.F0 = 1.00e6
+        self.F0 = None  # Force scale of the ArcLen measure, set once the force and the load have changed
         self.changed_tmax = False
 
     def Post_Remesh(self) -> None:
@@ -148,14 +154,11 @@ class DisplacementControl(BaseModel):
             return False
         time = self._weak_constant_value(time_constant)
         dt = self._weak_constant_value(dt_constant)
-        if time + dt < 0.0 and not self.negativeTime:
-            time = 0.0
-            dt = 0.0
-        self.u_target.value = self.rate * (time + dt)
+        self.u_target.value = self._applied_displacement(time, dt)
         return False
 
     def PenaltyForces(self, time, dt, u):
-        u_target = self.rate * (time + dt)
+        u_target = self._applied_displacement(time, dt)
         self.u_target.value = u_target
         penalty_force = -self.dummy * (u - self.u_target)
         return penalty_force
@@ -170,11 +173,12 @@ class DisplacementControl(BaseModel):
         ds = self.mesh.Get_Field_Boundary_Integrator(self.field_name, self.boundary)
         force = self.PenaltyForces(time, dt, field)
         Fext = comm.allreduce(fem.assemble_scalar(self.mesh.Compile_Form(force*ds)), op=MPI.SUM)
-        uExt = self.rate * (time + dt)
+        uExt = self._applied_displacement(time, dt)
         self.params.Global_Measures[f"{self.name}_F"] = Fext
         self.params.Global_Measures[f"{self.name}_u"] = uExt
         
-        self.ArcLen = np.sqrt((Fext-self.FOld)**2/(self.F0)**2 + (uExt - self.uOld)**2/(self.rate)**2)
+        force_term = 0.0 if self.F0 is None else (Fext - self.FOld)/self.F0
+        self.ArcLen = np.sqrt(force_term**2 + (uExt - self.uOld)**2/(self.rate)**2)
         self.params.Global_Measures[f"{self.name}_ArcLen"] = self.ArcLen
         
         
@@ -185,8 +189,11 @@ class DisplacementControl(BaseModel):
         self.params.Global_Measures[f"{self.name}_F_max"] = self.F_max
         #mprint(f"{self.name} - Current Force: {self.params.Global_Measures[f'{self.name}_F']:.6e}, Max Force: {self.F_max:.6e}")
         
-        if abs(self.F0 - 1.00e6) < 1.0e-8: # base on lin-el stress changes
-            self.F0 = abs(self.params.Global_Measures[f"{self.name}_F"])/np.abs((self.params.Global_Measures[f"{self.name}_u"] - self.uOld)/(self.rate))
+        if self.F0 is None:
+            force_change = abs(self.params.Global_Measures[f"{self.name}_F"] - self.FOld)
+            load_time = abs((self.params.Global_Measures[f"{self.name}_u"] - self.uOld)/self.rate)
+            if force_change > 0.0 and load_time > 0.0:
+                self.F0 = force_change/load_time
         
         self.FOld = self.params.Global_Measures[f"{self.name}_F"]
         self.uOld = self.params.Global_Measures[f"{self.name}_u"]
@@ -194,13 +201,22 @@ class DisplacementControl(BaseModel):
         t = self.params.t + self.params.dt
         dt = self.params.dt
         
-        if self.F_Cutoff != None:
-            if self.changed_tmax and abs(self.FOld/self.F_max)>self.F_Cutoff:
+        if self.F_Cutoff is not None:
+            force_ratio = abs(self.FOld/self.F_max) if self.F_max != 0.0 else 1.0
+            if self.changed_tmax and force_ratio > self.F_Cutoff:
                 self.params.end_time = self.original_tmax
                 self.changed_tmax = False
-            
-            if t>100.0*dt and abs(self.FOld/self.F_max)<self.F_Cutoff and self.changed_tmax == False:
+
+            # A hold phase before the loading (target fixed at zero) has no failure to end on
+            loading = t > 0.0 or self.negativeTime
+            if loading and force_ratio < self.F_Cutoff and not self.changed_tmax:
                 self.original_tmax = self.params.end_time
                 self.params.end_time = t + 50.0*dt
                 self.changed_tmax = True
-        
+
+    def _applied_displacement(self, time, dt) -> float:
+        """PRIVATE: The displacement applied at the end of the step from ``time`` to ``time + dt``, in the weak form
+        and in the measures: ``rate * (time + dt)``, held at zero for ``time + dt < 0`` unless ``negativeTime``."""
+        if time + dt < 0.0 and not self.negativeTime:
+            return 0.0
+        return self.rate * (time + dt)

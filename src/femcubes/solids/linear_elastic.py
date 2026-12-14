@@ -34,14 +34,18 @@ class LinearElastic(BaseModel):
 
     .. rubric:: Fields
 
-    * ``u``: displacement :math:`\mathbf{u}`, vector CG of order
-      ``Field_Orders["u"]``, solved in step ``Solution_Steps["u"]``.
-    * ``v``, ``a``: velocity and acceleration, vector CG of the same order
-      (Newmark, not solved for).
+    * ``u``: displacement :math:`\mathbf{u}`, vector field of order
+      ``Field_Orders["u"]`` and family ``Field_Families["u"]``: ``"CG"``
+      (default) or ``"CG_Bubble"`` (order 2, see "Bubble-enriched fields"
+      in the mesh documentation); solved in step ``Solution_Steps["u"]``.
+    * ``v``, ``a``: velocity and acceleration, vector fields of the same
+      family and order (Newmark, not solved for).
     * ``uOld``, ``vOld``, ``aOld``: committed :math:`\mathbf{u}_n`,
       :math:`\dot{\mathbf{u}}_n`, :math:`\ddot{\mathbf{u}}_n`.
     * ``p``: output pressure :math:`-\lambda\,\mathrm{tr}\,\boldsymbol{\varepsilon}(\mathbf{u})`,
-      DG of order ``Field_Orders["u"] - 1``.
+      DG of order ``Field_Orders["u"] - 1``, interpolated at its nodes
+      (with ``"CG_Bubble"`` the cell vertices, where the gradients of the
+      bubbles vanish).
     * ``sigma``: output Cauchy stress, quadrature field with six Mandel
       components (``sigma_xx``, ``sigma_xy``, ... for output).
     * ``ElasticEnergy``: crack driving force, scalar quadrature field;
@@ -122,6 +126,7 @@ class LinearElastic(BaseModel):
         class Params(ParamsTemplate):
             dim = 2                          # REQUIRED: 2 or 3
             Field_Orders = {"u": 2}          # REQUIRED: polynomial order of u
+            Field_Families = {"u": "CG"}     # OPTIONAL (default "CG"): family of u, "CG" or "CG_Bubble" (order 2)
             Solution_Steps = {"u": 0}        # REQUIRED: staggered step solving u
             gravity = -9.81                  # REQUIRED: acceleration along the last axis (m/s^2)
             Newmark_Beta = 0.25              # REQUIRED: Newmark beta (-)
@@ -159,12 +164,13 @@ class LinearElastic(BaseModel):
         super().__init__(name, params, mesh)
         self.dim = params.dim
         
-        mesh.Add_Vector_Field("u", "Displacement [m]", "CG", params.Field_Orders["u"], params.dim, domain=self.domain)
-        mesh.Add_Vector_Field("uOld", "Old Displacement [m]", "CG", params.Field_Orders["u"], params.dim, domain=self.domain)
-        mesh.Add_Vector_Field("v", "Velocity [m/s]", "CG", params.Field_Orders["u"], params.dim, domain=self.domain)
-        mesh.Add_Vector_Field("vOld", "Old Velocity [m/s]", "CG", params.Field_Orders["u"], params.dim, domain=self.domain)
-        mesh.Add_Vector_Field("a", "Acceleration [m/s²]", "CG", params.Field_Orders["u"], params.dim, domain=self.domain)
-        mesh.Add_Vector_Field("aOld", "Old Acceleration [m/s²]", "CG", params.Field_Orders["u"], params.dim, domain=self.domain)
+        family = mesh.Get_Field_Family("u", ("CG", "CG_Bubble"))
+        mesh.Add_Vector_Field("u", "Displacement [m]", family, params.Field_Orders["u"], params.dim, domain=self.domain)
+        mesh.Add_Vector_Field("uOld", "Old Displacement [m]", family, params.Field_Orders["u"], params.dim, domain=self.domain)
+        mesh.Add_Vector_Field("v", "Velocity [m/s]", family, params.Field_Orders["u"], params.dim, domain=self.domain)
+        mesh.Add_Vector_Field("vOld", "Old Velocity [m/s]", family, params.Field_Orders["u"], params.dim, domain=self.domain)
+        mesh.Add_Vector_Field("a", "Acceleration [m/s²]", family, params.Field_Orders["u"], params.dim, domain=self.domain)
+        mesh.Add_Vector_Field("aOld", "Old Acceleration [m/s²]", family, params.Field_Orders["u"], params.dim, domain=self.domain)
 
         mesh.Add_Field("p", "Pressure [Pa]", "DG", params.Field_Orders["u"] - 1, domain=self.domain) # Pressure field for post-processing
         mesh.Add_Quadrature_Field("sigma", "Stress field [Pa]", (6, 1), domain=self.domain)

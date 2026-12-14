@@ -46,6 +46,18 @@ class ParamsTemplate:
     Instantiating the subclass copies mutable class attributes like
     ``Global_Measures`` or ``Plot_Fields`` onto the instance so tests or
     runs never share state accidentally.
+
+    ``Quadrature_Degree`` (optional, default 4, read by the mesh) is the
+    degree of the one quadrature rule of all integration and of the
+    quadrature fields, see "Quadrature" in the mesh documentation.
+
+    ``Field_Families`` (optional, read by the mesh) maps field names to
+    finite-element families, as ``Field_Orders`` maps them to orders, e.g.
+    ``{"u": "CG_Bubble"}``; a field it does not name is ``"CG"``. Models
+    read it for the fields whose family they let the user choose (the
+    displacement ``u`` of the displacement-based solid models and of the
+    pore-pressure model), see "Field Families" in the parameter
+    documentation.
     """
 
     DEBUG_PRINT_TIMING: bool = False
@@ -57,9 +69,6 @@ class ParamsTemplate:
     n_passes: int = 1
     max_it: int = 100
     LBFGS_History: int = 10
-    LBFGS_LineSearch_MaxIter: int = 20
-    LBFGS_LineSearch_Tolerance: float = 0.9
-    LBFGS_LineSearch_MaxResidualGrowth: float = 2.0
     LBFGS_StagnationIterations: int = 5
     LBFGS_RecoveryLineSearchTolerance: float = 0.1
     LBFGS_PowellDamping: float = 0.2
@@ -82,6 +91,7 @@ class ParamsTemplate:
     save_Mesh_every_step: bool = False
     record_movie: bool = False
     movie_fps: int = 10
+    Plot_Interval: int = 1
     RO_zscale: float = 1.0
 
     # ── Mesh-refinement defaults ─────────────────────────────────────

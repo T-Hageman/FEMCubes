@@ -29,6 +29,27 @@ Set ``OMP_NUM_THREADS=1`` (``source scripts/limit_omp.sh``) when running the
 tests in parallel, so that the worker processes do not oversubscribe the
 machine.
 
+Test output
+-----------
+
+Tests that run a model write output to their ``output_dir``. A test that
+does not set one gets a folder of its own, ``femcubes_output`` in its pytest
+``tmp_path`` (an autouse fixture of the root ``conftest.py``), so tests
+running in parallel never share an output folder and nothing is written into
+the working directory. Tests that set ``output_dir``, and the MPI tests whose
+subprocesses choose their own folders, are not affected.
+
+The temporary folders are pytest's, under ``/tmp/pytest-of-<user>/``
+(``--basetemp`` or ``PYTEST_DEBUG_TEMPROOT`` move them). The settings
+``tmp_path_retention_policy = "failed"`` and ``tmp_path_retention_count = 1``
+in ``pyproject.toml`` make pytest remove the folder of every passing test at
+its end and the folders of earlier runs at the start of the next run, so
+after a run only the folders of the tests that failed in it remain, for
+inspection: ``pytest-<n>/popen-gw<k>/<test name>/`` with ``pytest-xdist``,
+``pytest-<n>/<test name>/`` without. The same applies to the ``tmp_path`` of
+every test, and to ``scripts/run_tests.py``, the fast subset and a plain
+``pytest`` alike.
+
 Markers
 -------
 
@@ -60,8 +81,6 @@ Writing tests
 * Mesh tests use the ``Sample_Parameters()`` of the mesh generator instead of
   local parameter objects.
 * Every bug fix comes with a regression test.
-* For ``numba.njit`` functions, coverage does not see the compiled body. Where
-  branch coverage matters, also test the ``.py_func`` of the function.
 * Behaviour that depends on the parallel layout gets a dedicated ``mpi`` test.
 
 Coverage

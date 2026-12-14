@@ -94,6 +94,7 @@ class _MeshPlotting:
         self._mesh_plot_visible: bool = False
         self._mesh_plot_movie_path: str | None = None
         self._mesh_plot_movie_disabled: bool = False
+        self._plots_due: bool = True
         self._plot_mesh_data = None
         self._plot_mesh_data_epoch: int | None = None
 
@@ -283,6 +284,23 @@ class _MeshPlotting:
         save_reduced_order_plots = getattr(self, "_save_reduced_order_plots", None)
         if save_reduced_order_plots is not None:
             save_reduced_order_plots(folder_path)
+
+    @property
+    def plots_due(self) -> bool:
+        """Whether the plots are updated in the current time step (see :meth:`Set_Plots_Due`)."""
+        return self._plots_due
+
+    def Set_Plots_Due(self, due: bool) -> None:
+        """Mark whether the plots are updated in the current time step.
+
+        ``TimeSolver`` sets this before every step from ``Plot_Interval``.
+        While it is ``False``, mesh refinement does not redraw the mesh plot
+        or add frames to its movie; the time solver redraws the mesh at the
+        next plotted step instead. The value must be the same on all ranks.
+        """
+        if not isinstance(due, bool):
+            raise TypeError("Set_Plots_Due expects a bool.")
+        self._plots_due = due
 
     def Plot_Fields(self):
         """Plot the fields listed in ``params.Plot_Fields``.

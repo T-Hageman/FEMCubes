@@ -7,8 +7,8 @@ authors:
     given-names: Tim
     affiliation: "Department of Engineering Science, University of Oxford"
     orcid: "https://orcid.org/0000-0001-7770-7440"
-version: 0.1.0
-date-released: 2026-11-30
+version: 0.1.1
+date-released: 2026-12-14
 license: MIT
 repository-code: "https://github.com/T-Hageman/FEMCubes"
 url: "https://t-hageman.github.io/FEMCubes/"

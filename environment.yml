@@ -32,7 +32,6 @@ dependencies:
   # Runtime numerics, meshing, and plotting
   - numpy=2.3.4
   - scipy=1.16.3
-  - numba=0.63.1
   - threadpoolctl=3.6.0
   # Parallel FEMCubes output uses HDF5's MPI driver; select the same MPICH
   # variant as the rest of this environment rather than conda-forge's nompi build.
@@ -45,7 +44,7 @@ dependencies:
   # C++ extension build toolchain
   - cxx-compiler=1.11.0
   # The verified machine uses system CMake 3.22.1. Conda's contemporary
-  # Python/Numba stack requires a newer zlib than that CMake build allows.
+  # Python stack requires a newer zlib than that CMake build allows.
   - cmake=3.31.6
   - make=4.3
   - eigen=5.0.1

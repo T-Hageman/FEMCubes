@@ -2,11 +2,15 @@
 
 import numpy as np
 import pytest
+import ufl
 from dolfinx import fem, mesh as dmesh
 
 import femcubes.solids  # noqa: F401 - ensure model registration
 from femcubes.core.params_template import ParamsTemplate
 from femcubes.core.mesh.mesh import Mesh
+from femcubes.core.physics.physics import Physics
+from femcubes.core.solvers.step_solver import StepSolver
+from femcubes.mesh_generators import rectangle
 from femcubes.mesh_generators.two_squared import Sample_Parameters
 from femcubes.solids.no_phase_field import No_PhaseField
 
@@ -195,3 +199,70 @@ def test_quadratic_bernstein_region_constraint_preserves_other_fields(mixed):
     if mixed:
         auxiliary = mesh.Get_Field_For_Output("auxiliary").collapse_component(0)
         np.testing.assert_allclose(auxiliary.x.array, 3.0)
+
+
+def _augmented_lagrangian_problem(length, formulation="AT2"):
+    """PRIVATE: Phase field with the augmented-Lagrangian irreversibility, held at zero for x <= 0.5, driven by a
+    prescribed driving force that is largest at x = 0, inside the held region."""
+    params = rectangle.Sample_Parameters()
+    params.Lx, params.Ly, params.dx = length, 1.0, 0.1
+    params.Quadrature_Degree = 2
+    params.Global_Measures = {}
+    params.Materials = {"M": {"Gc": 1.0, "ell": 0.1, "kappa": 1.0e-3, "PF_formulation": formulation}}
+    params.Field_Orders = {"phasefield": 2}
+    params.Solution_Steps = {"phasefield": 0}
+    params.ModelNames = ["PF", "NoPF"]
+    params.Models = {
+        "PF": {"Type": "Solid:PhaseField", "Material": "M", "Irreversible_Method": "AL", "CDF_field": "DrivingEnergy"},
+        "NoPF": {"Type": "Solid:No_PhaseField", "x_range": [-1.0, 0.5], "y_range": [-1.0, 2.0]},
+    }
+    params.t, params.dt = 0.0, 1.0
+    params.max_it, params.abs_tol, params.rel_tol = 40, 1.0e-10, 1.0e-12
+    params.line_search = True
+    mesh = Mesh(params)
+    mesh.Add_Quadrature_Field("DrivingEnergy", "Crack driving energy", ())
+    physics = Physics(mesh, params)
+    physics.Initialize_Fields()
+    return mesh, physics, StepSolver(params, physics)
+
+
+def _solve_increment(mesh, physics, solver, scale):
+    """PRIVATE: Solve the phase field for the driving force scale (50 exp(-x / 0.3) + 0.5) and commit it."""
+    x = ufl.SpatialCoordinate(mesh.mesh)
+    mesh.Set_From_Expression("DrivingEnergy", scale * (50.0 * ufl.exp(-x[0] / 0.3) + 0.5))
+    solver.Solve_Step()
+    physics.commit()
+
+
+@pytest.mark.parametrize("formulation, length, scales", [
+    ("AT2", 1.0, [1.0, 2.0, 4.0]), ("AT2", 2.0, [1.0, 0.3]), ("HO-AT2", 2.0, [1.0, 0.3]),
+], ids=["loading", "unloading", "unloading_HO-AT2"])
+def test_augmented_lagrangian_multiplier_is_held_where_the_phase_field_is_held(formulation, length, scales):
+    # Where phi is held, the multiplier equation is satisfied by every non-positive multiplier and its tangent
+    # vanishes on the active set. Left free, the multiplier cycled there and the last increment stalled (residual
+    # flat in the multiplier rows inside the region, its active set changing at about 200 points per iteration).
+    mesh, physics, solver = _augmented_lagrangian_problem(length, formulation)
+    for scale in scales:
+        _solve_increment(mesh, physics, solver, scale)
+
+    bcs = physics.models["NoPF"].get_bcs_for_field("LMultiplier_PF")
+    held = bcs[0].dof_indices()[0]
+    assert mesh.mesh.comm.allreduce(held.size) > 0
+    np.testing.assert_allclose(mesh.Get_Field("LMultiplier_PF").x.array[held], 0.0, atol=1.0e-14)
+
+
+def test_holding_the_multiplier_leaves_a_converging_phase_field_unchanged(monkeypatch):
+    # An increment that converged with the multiplier left free gives the same phase field with it held.
+    mesh, physics, solver = _augmented_lagrangian_problem(2.0)
+    _solve_increment(mesh, physics, solver, 1.0)
+    held = mesh.Get_Field("phasefield").x.array.copy()
+
+    original = No_PhaseField.get_bcs_for_field
+    monkeypatch.setattr(No_PhaseField, "get_bcs_for_field",
+                        lambda self, name: None if name == "LMultiplier_PF" else original(self, name))
+    mesh, physics, solver = _augmented_lagrangian_problem(2.0)
+    _solve_increment(mesh, physics, solver, 1.0)
+    free = mesh.Get_Field("phasefield").x.array
+
+    assert np.abs(free).max() > 0.1
+    np.testing.assert_allclose(held, free, rtol=0.0, atol=1.0e-12)

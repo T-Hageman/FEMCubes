@@ -590,6 +590,113 @@ def _run_quadrature_transfer_checks() -> None:
         transfer_module._populate_reconstructed_dg_field = original_populate
 
 
+def _run_admissible_range_checks() -> None:
+    """Run two-rank checks of the admissible range of quadrature fields at a partition interface."""
+
+    import numpy as np
+    from mpi4py import MPI
+
+    from femcubes.core.params_template import ParamsTemplate
+    from femcubes.core.mesh.mesh import Mesh
+    from femcubes.core.mesh.refinement import (
+        CellIndicatorResult,
+        FieldThresholdIndicatorConfig,
+        RefinementConfig,
+        expand_refinement_buffer,
+        refine_mesh_topology,
+        snapshot_registered_fields,
+        transfer_quadrature_fields,
+        transfer_standard_fields,
+    )
+    from femcubes.core.mesh.refinement.transfer import _create_refinement_transfer_plan
+    from femcubes.core.utils.mpi_utils import comm, rank, size
+
+    if size != 2:
+        raise RuntimeError("The admissible-range checks require exactly two ranks.")
+
+    class Params(ParamsTemplate):
+        MeshType = "Rectangle"
+        Lx = 4.0
+        Ly = 1.0
+        dx = 0.35
+        dim = 2
+        Quadrature_Degree = 3
+
+    mesh_wrapper = Mesh(Params())
+    limits = {"q": {}, "q_range": {"lower_bound": 0.0, "upper_bound": 1.0},
+              "v": {}, "v_range": {"lower_bound": 1.0e-3}}
+    for name, shape in (("q", ()), ("q_range", ()), ("v", (2, 1)), ("v_range", (2, 1))):
+        field = mesh_wrapper.Add_Quadrature_Field(name, name, shape, **limits[name])
+        # One sample of each cell 1, the others 0, and the reverse in every other cell (owners' values on ghosts)
+        dofmap = field.function_space.dofmap
+        values = field.x.array.reshape(-1, dofmap.index_map_bs)
+        values[:] = 0.0
+        values[dofmap.list[:, 0]] = 1.0
+        values[dofmap.list[1::2]] = 1.0 - values[dofmap.list[1::2]]
+        field.x.scatter_forward()
+    snapshot = snapshot_registered_fields(mesh_wrapper)
+
+    # Refine around a cell of rank 1 at the partition interface, so that both ranks have split ghost children
+    mesh = mesh_wrapper.mesh
+    topology = mesh.topology
+    tdim = topology.dim
+    owned_count = topology.index_map(tdim).size_local
+    topology.create_connectivity(tdim, tdim - 1)
+    topology.create_connectivity(tdim - 1, tdim)
+    cell_to_facet = topology.connectivity(tdim, tdim - 1)
+    facet_to_cell = topology.connectivity(tdim - 1, tdim)
+    interface_owned = [cell for cell in range(owned_count)
+                       if any(np.any(facet_to_cell.links(facet) >= owned_count) for facet in cell_to_facet.links(cell))]
+    marked = np.zeros(owned_count, dtype=bool)
+    if rank == 1:
+        marked[interface_owned[0]] = True
+    cells = np.arange(owned_count, dtype=np.int32)
+    indicator = CellIndicatorResult(cells=cells, values=marked.astype(float), diameters=mesh.h(tdim, cells),
+                                    threshold_mask=marked.copy(), size_mask=np.ones(owned_count, dtype=bool),
+                                    marked_mask=marked.copy())
+    artifacts = refine_mesh_topology(mesh, expand_refinement_buffer(mesh_wrapper, indicator, buffer_layers=1, target_h=0.1))
+    complete = transfer_quadrature_fields(snapshot, artifacts, transfer_standard_fields(snapshot, artifacts))
+
+    plan = _create_refinement_transfer_plan(mesh, artifacts)
+    target_owned = artifacts.refined_mesh.topology.index_map(tdim).size_local
+    assert comm.allreduce(int(np.count_nonzero(plan.split_cells >= target_owned)), op=MPI.SUM) > 0
+
+    def cell_samples(field, cell_indices):
+        value_size = field.function_space.dofmap.index_map_bs
+        return field.x.array.reshape(-1, value_size)[field.function_space.dofmap.list[cell_indices]]
+
+    owned_split = plan.split_cells[plan.split_cells < target_owned]
+    for unbounded, bounded in (("q", "q_range"), ("v", "v_range")):
+        lower, upper = limits[bounded].get("lower_bound"), limits[bounded].get("upper_bound")
+        # Owned and ghost children, after the synchronization, are the reconstruction clipped to the range
+        computed = cell_samples(complete.fields[unbounded], plan.split_cells)
+        clipped = cell_samples(complete.fields[bounded], plan.split_cells)
+        np.testing.assert_array_equal(clipped, np.clip(computed, lower, upper))
+        np.testing.assert_array_equal(cell_samples(complete.fields[bounded], plan.unchanged_cells),
+                                      cell_samples(snapshot.fields[bounded], plan.parent_cells[plan.unchanged_cells]))
+        changed = comm.allreduce(int(np.count_nonzero(cell_samples(complete.fields[bounded], owned_split)
+                                                      != cell_samples(complete.fields[unbounded], owned_split))),
+                                 op=MPI.SUM)
+        counts = comm.allgather(complete.diagnostics[bounded].global_clipped_values)
+        assert changed > 0 and counts == [changed] * size
+        assert complete.diagnostics[unbounded].global_clipped_values is None
+
+    # The live pipeline with repartitioning: the migration copies the clipped values
+    mark = mesh_wrapper.Add_Field("mark", "mark", "DG", 0)
+    mark.interpolate(lambda x: (x[0] < 1.0).astype(float))  # on one side: the refinement unbalances the partition
+    config = RefinementConfig(enabled=True, indicator=FieldThresholdIndicatorConfig(field="mark", threshold=0.5),
+                              target_h=0.05, buffer_layers=1, repartition=True, repartition_imbalance_threshold=1.0)
+    result = mesh_wrapper.Refine_From_Indicator(config)
+    assert result.installed and result.report.repartitioned
+    assert result.initial_transfer_diagnostics["q_range"].global_clipped_values > 0
+    for name, (lower, upper) in (("q_range", (0.0, 1.0)), ("v_range", (1.0e-3, np.inf))):
+        values = mesh_wrapper.fields[name].x.array
+        assert comm.allreduce(float(np.min(values, initial=np.inf)), op=MPI.MIN) >= min(lower, 0.0)
+        assert comm.allreduce(float(np.max(values, initial=-np.inf)), op=MPI.MAX) <= max(upper, 1.0)
+    for name in ("q", "v"):
+        assert comm.allreduce(float(np.min(mesh_wrapper.fields[name].x.array, initial=np.inf)), op=MPI.MIN) < 0.0
+
+
 def _run_live_install_checks() -> None:
     """Run two-rank live installation and collective visualization checks."""
 
@@ -1001,6 +1108,28 @@ def test_two_rank_quadrature_field_transfer():
 
 
 @pytest.mark.mpi
+def test_two_rank_admissible_range_of_quadrature_fields():
+    """Clipping to a declared range must hold on owned and ghost children and be reported once."""
+
+    mpirun = shutil.which("mpirun")
+    if mpirun is None:
+        pytest.skip("mpirun not available")
+    test_path = Path(__file__).resolve()
+    project_root = test_path.parents[4]
+    cmd, environment = _mpi_python_invocation(mpirun, [str(test_path), "--admissible-range-check"])
+    if os.geteuid() == 0:
+        cmd.insert(1, "--allow-run-as-root")
+    result = subprocess.run(cmd, cwd=project_root, capture_output=True, text=True, env=environment, timeout=120)
+    if result.returncode != 0:
+        output = "\n".join((result.stdout, result.stderr)).strip()
+        raise AssertionError(f"MPI admissible-range checks failed:\n{output}")
+    # The detached transfer and the live refinement each report the clipped values of the two bounded fields once
+    assert result.stdout.count("Refinement transfer of 'q_range': clipped") == 2
+    assert result.stdout.count("Refinement transfer of 'v_range': clipped") == 2
+    assert "Refinement transfer of 'q':" not in result.stdout
+
+
+@pytest.mark.mpi
 def test_two_rank_live_install_and_collective_visualization():
     """Every rank must install and enter requested remesh visualization calls."""
 
@@ -1100,6 +1229,8 @@ if __name__ == "__main__":
         _run_field_transfer_checks()
     elif "--quadrature-transfer-check" in sys.argv:
         _run_quadrature_transfer_checks()
+    elif "--admissible-range-check" in sys.argv:
+        _run_admissible_range_checks()
     elif "--live-install-check" in sys.argv:
         _run_live_install_checks()
     elif "--repartition-check" in sys.argv:

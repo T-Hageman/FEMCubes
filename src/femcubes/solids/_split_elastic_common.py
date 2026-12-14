@@ -5,6 +5,8 @@ import math
 import numpy as np
 import ufl
 
+from femcubes.core.utils.maths_utils import crack_density_constant
+
 from femcubes.solids.cpp_kernels.viscoelastic._viscoelastic_kernels_cpp import elastic_split_drivers
 
 
@@ -93,4 +95,5 @@ def _strength_driver(squared_positive_stress, gc, ell, tensile_strength, formula
         if clip_at2:
             excess = np.maximum(excess, 0.0)
         return gc / (4.0*ell) * excess
-    return 3.0*gc / (16.0*ell) * strength
+    # AT1 types: threshold G_c / (2 c_w ell) at the tensile strength (3 G_c / (16 ell) for AT1)
+    return gc / (2.0*crack_density_constant(formulation)*ell) * strength

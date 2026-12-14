@@ -188,7 +188,7 @@ The recovery hierarchy is:
    - reduce damage to its target at fixed strain and dt.
 5. Finish with exact target parameters and construct the tangent there.
 
-The simultaneous path was important for compression-dominated r2_DP cases.
+The simultaneous path was important for compression-dominated r2_coaxial_DP cases.
 The ordered path was important for damaged, near-hydrostatic r1 and r1_DP
 plane-stress cases. Retaining both was more reliable than selecting one
 globally.
@@ -274,7 +274,7 @@ Time and damage homotopies are secondary recovery tools.
 ### Use only ordered continuation
 
 Although physically intuitive, separating strain, time, and damage ramps
-regressed a small set of r2_DP compression cases. The simultaneous path must
+regressed a small set of r2_coaxial_DP compression cases. The simultaneous path must
 remain available before the ordered fallback.
 
 ### Print every failed internal attempt
@@ -337,7 +337,7 @@ They cover:
 - active high-damage updates;
 - below-strength inactive behavior;
 - representative active-set and continuation stalls;
-- large-dt r2_DP recovery in both plane modes.
+- large-dt r2_coaxial_DP recovery in both plane modes.
 
 The long stability sweep is:
 
@@ -347,7 +347,7 @@ femcubes/solids/tests/test_cohesive_viscoelastic_stability_full_model.py
 
 It is marked full_model and covers:
 
-- r1, r2, r1_DP, and r2_DP;
+- r1, r2, r1_DP, and r2_coaxial_DP;
 - plane strain and plane stress;
 - ten time-increment sizes;
 - six damage levels;

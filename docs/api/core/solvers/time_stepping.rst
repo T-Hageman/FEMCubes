@@ -68,6 +68,10 @@ without it, the policy is ``"None"``. The keys and their defaults are:
 ``"Measure"``, ``"Target_Change"``
    the name of the global measure (an entry of ``params.Global_Measures``)
    and its largest accepted value per increment (``"Measure"``).
+``"Large_Step_Measure"``, ``"Large_Step_Target_Change"``, ``"Large_Step_dt"``
+   optional, all three or none: a second global measure and its largest
+   accepted value per increment, checked only for increments longer than
+   ``Large_Step_dt`` (``"Measure"``; see `Large-step measure`_).
 ``"dt_cut_factor"`` (default 2)
    the factor by which ``"Measure"`` divides ``dt`` when an increment exceeds
    ``Target_Change``; it must be larger than one.
@@ -175,6 +179,38 @@ starts to fall, and up to 30 s afterwards:
                           "Measure": "Crack_Length_Change",
                           "Target_Change": 2.0 * ell
        }
+
+Large-step measure
+^^^^^^^^^^^^^^^^^^
+
+Some fracture models need one measure while the load is applied
+quasi-statically and another once the crack runs. In a cohesive model whose
+band opens as eigenstrain well before the phase field grows, for example, the
+crack length hardly changes ahead of the peak load, while a target on the
+eigenstrain increment that resolves the peak would cut the dynamic steps far
+below what the crack growth requires. The optional keys
+``Large_Step_Measure``, ``Large_Step_Target_Change`` and ``Large_Step_dt``
+add a second criterion that applies to long increments only: a converged
+increment is repeated with ``dt / dt_cut_factor`` when ``Measure`` exceeds
+``Target_Change``, or when ``dt > Large_Step_dt`` and ``Large_Step_Measure``
+exceeds ``Large_Step_Target_Change``. The bound ``Large_Step_dt`` separates
+quasi-static from dynamic increments, for instance many periods of the
+lowest vibration mode of the specimen. Nothing is stored between increments:
+an increment that grows back above the bound is checked against both
+measures again. All three keys are required together, ``Large_Step_dt`` must
+be positive, and both measures must be global measures of the models:
+
+.. code-block:: python
+
+   TimeStepControl = {"Type": "Measure",
+                      "Measure": "Crack_Length_Change",          # every increment
+                      "Target_Change": 0.1 * ell,
+                      "Large_Step_Measure": "Eta_Increment",     # increments longer than Large_Step_dt only; a global
+                      "Large_Step_Target_Change": 2.5e-4,        # measure of the solid model (name of the model's choice)
+                      "Large_Step_dt": 1.0e-4,
+                      "time_list": [0.0],
+                      "dt_list": [5.0],
+                      "dt_min": 1.0e-11}
 
 Landing on t = 0 and on the end time
 ------------------------------------

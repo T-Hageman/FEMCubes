@@ -7,6 +7,8 @@ defined here; they differ only in the integration-point update returned by
 ``_build_update``. The base class has no ``MODEL_TYPE`` and is not registered.
 """
 
+import warnings
+
 from ufl import inner, dot
 import numpy as np
 from petsc4py import PETSc
@@ -27,11 +29,21 @@ from femcubes.solids.cpp_kernels.cohesive_viscoelastic._cohesive_viscoelastic_ke
 from femcubes.solids._domain_points import _DomainPoints
 
 #: Supported values of the material entry ``FailureType``.
-FAILURE_TYPES = ("r1", "r1_DP", "r2", "r2_DP", "r2_2L", "r2_2L_DP", "r2_2L_PSD")
+FAILURE_TYPES = ("r1", "r1_DP", "r2_coaxial", "r2_coaxial_DP", "r2_voldev", "r2_voldev_DP", "r2_opening", "r2_crack_frame")
+#: Names of failure types in version 0.1.0, accepted with a ``FutureWarning`` until 1.0, and their current names.
+RENAMED_FAILURE_TYPES = {"r2": "r2_coaxial", "r2_DP": "r2_coaxial_DP", "r2_2L": "r2_voldev",
+                         "r2_2L_DP": "r2_voldev_DP", "r2_2L_PSD": "r2_opening"}
 
 
-def check_failure_type(failure_type: str) -> str:
-    """Return ``failure_type`` if it is one of :data:`FAILURE_TYPES`, else raise a ``ValueError``."""
+def resolve_failure_type(failure_type: str) -> str:
+    """Return the name of ``failure_type`` in :data:`FAILURE_TYPES`: itself, or for a name of
+    :data:`RENAMED_FAILURE_TYPES` its current name, with a ``FutureWarning``. Other values raise a
+    ``ValueError``."""
+    if failure_type in RENAMED_FAILURE_TYPES:
+        current = RENAMED_FAILURE_TYPES[failure_type]
+        warnings.warn(f"FailureType {failure_type!r} is now called {current!r}; the old name will be removed in "
+                      "version 1.0.", FutureWarning, stacklevel=2)
+        return current
     if failure_type not in FAILURE_TYPES:
         raise ValueError(f"Unknown FailureType {failure_type!r}; supported: {', '.join(FAILURE_TYPES)}.")
     return failure_type
@@ -106,15 +118,23 @@ class _CohesiveViscoElasticBase(BaseModel):
         self.ell = material["ell"]
         self.f_s = material["f_s"]
         self.kappa = material.get("kappa", 1e-3)
-        self.failureType = material.get("FailureType", "r1")
         self.DP_phi = material.get("DP_phi", 0.0)
         self.DP_q = material.get("DP_q", self.f_s)
+        if self.failureType == "r2_crack_frame":
+            # compressive strength along an open crack, bound of the strain released in the crack plane relative
+            # to the opening (None: the default for the elastic constants, see crack_frame_release), and
+            # residual stiffness of the total strain (fraction of the elastic stiffness)
+            self.f_c = material.get("f_c", 10.0 * self.f_t)
+            self.k_release = material.get("k_release")
+            self.kappa_s = material.get("kappa_s", 1.0e-7)
 
         self.d_e = None
+        self.orientation = None     # r2_crack_frame: orientation tensor of the phase-field crack (Mandel, UFL)
 
         # Expression caches
         self._strain_expr = None
         self._damage_expr = None
+        self._orientation_expr = None
 
         # Global measures of the cohesive fracture strain (time series)
         self.eta_active_threshold = float(
@@ -136,6 +156,7 @@ class _CohesiveViscoElasticBase(BaseModel):
         """Clear quadrature expressions compiled on the previous mesh."""
         self._strain_expr = None
         self._damage_expr = None
+        self._orientation_expr = None
         self._eta_area_form = None
         self._points.reset()
 
@@ -220,10 +241,21 @@ class _CohesiveViscoElasticBase(BaseModel):
         return False
 
     def Update_PhaseField_Fields(self) -> None:
-        """Rebuild the degradation d_e of the failure potential from the phase field."""
+        """Rebuild the degradation d_e of the failure potential from the phase field, and for
+        "r2_crack_frame" the orientation tensor of the phase-field crack."""
         phi_lim = conditional(lt(self.mesh.Get_Field("phasefield"), 1.0),self.mesh.Get_Field("phasefield"), 1.0)
         phi_lim = conditional(lt(phi_lim, 0.0), 0.0, phi_lim)
         self.d_e = (1 - self.kappa) * (1.0 - phi_lim) ** 2 + self.kappa
+        if self.failureType == "r2_crack_frame":
+            if "phasefield_grad" not in self.mesh.fields:
+                raise ValueError('FailureType "r2_crack_frame" takes the crack normal from the gradient field of the '
+                                 'phase field: use Solid:PhaseField with PF_formulation "HO-AT1" or "HO-AT2".')
+            # T = ell^2 q q^T + ell^4 H H, with q the gradient field of the phase field and H = sym(grad q) its
+            # second gradient: the direction of its largest principal value is the crack normal, both on the
+            # flanks of the band (q) and on its centre line, where q vanishes (H)
+            q = self.mesh.Get_Field("phasefield_grad")
+            H = ufl.sym(ufl.grad(q))
+            self.orientation = Tensor_To_Mandel_UFL(self.ell ** 2 * ufl.outer(q, q) + self.ell ** 4 * H * H, self.dim)
 
     def Add_KF(self, K, F, step: int) -> None:
         """
@@ -351,7 +383,11 @@ class _CohesiveViscoElasticBase(BaseModel):
         )
 
     def _multiplier_slots(self, failure_type: str) -> int:
-        """PRIVATE: components of ``LambdaField_coh`` per point: 3 for "r2_2L_PSD", 2 otherwise."""
+        """PRIVATE: components of ``LambdaField_coh`` per point in the C++ kernel: 3 for "r2_opening", 2
+        otherwise. The kernel does not have "r2_crack_frame"."""
+        if failure_type == "r2_crack_frame":
+            raise NotImplementedError('FailureType "r2_crack_frame" is not implemented in the C++ kernel; use '
+                                      "Solid:Cohesive_ViscoElastic or Solid:Cohesive_LinearElastic.")
         return _cohesive_multiplier_slots(failure_type)
 
     @staticmethod
@@ -372,12 +408,13 @@ class _CohesiveViscoElasticBase(BaseModel):
         """PRIVATE: Register fields shared by cohesive visco-elastic models."""
 
         # --- Displacement / velocity / acceleration fields ---
-        mesh.Add_Vector_Field("u", "Displacement [m]", "CG", params.Field_Orders["u"], self.dim, domain=self.domain)
-        mesh.Add_Vector_Field("uOld", "Old Displacement [m]", "CG", params.Field_Orders["u"], self.dim, domain=self.domain)
-        mesh.Add_Vector_Field("v", "Velocity [m/s]", "CG", params.Field_Orders["u"], self.dim, domain=self.domain)
-        mesh.Add_Vector_Field("vOld", "Old Velocity [m/s]", "CG", params.Field_Orders["u"], self.dim, domain=self.domain)
-        mesh.Add_Vector_Field("a", "Acceleration [m/s²]", "CG", params.Field_Orders["u"], self.dim, domain=self.domain)
-        mesh.Add_Vector_Field("aOld", "Old Acceleration [m/s²]", "CG", params.Field_Orders["u"], self.dim, domain=self.domain)
+        family = mesh.Get_Field_Family("u", ("CG", "CG_Bubble"))
+        mesh.Add_Vector_Field("u", "Displacement [m]", family, params.Field_Orders["u"], self.dim, domain=self.domain)
+        mesh.Add_Vector_Field("uOld", "Old Displacement [m]", family, params.Field_Orders["u"], self.dim, domain=self.domain)
+        mesh.Add_Vector_Field("v", "Velocity [m/s]", family, params.Field_Orders["u"], self.dim, domain=self.domain)
+        mesh.Add_Vector_Field("vOld", "Old Velocity [m/s]", family, params.Field_Orders["u"], self.dim, domain=self.domain)
+        mesh.Add_Vector_Field("a", "Acceleration [m/s²]", family, params.Field_Orders["u"], self.dim, domain=self.domain)
+        mesh.Add_Vector_Field("aOld", "Old Acceleration [m/s²]", family, params.Field_Orders["u"], self.dim, domain=self.domain)
 
         # --- Stress / tangent ---
         mesh.Add_Quadrature_Field("sigma", "Stress field [Pa]", (6, 1), domain=self.domain)
@@ -394,7 +431,8 @@ class _CohesiveViscoElasticBase(BaseModel):
         mesh.Add_Quadrature_Field("etaOld", "Old cohesive fracture strain [-]", (6, 1), domain=self.domain)
         mesh.Add_Quadrature_Field("etaNorm", "Norm of cohesive fracture strain [-]", (), domain=self.domain)
         material = params.Materials[params.Models[self.name]["Material"]]
-        slots = self._multiplier_slots(check_failure_type(material.get("FailureType", "r1")))
+        self.failureType = resolve_failure_type(material.get("FailureType", "r1"))
+        slots = self._multiplier_slots(self.failureType)
         mesh.Add_Quadrature_Field("LambdaField_coh", "Cohesive internal variable field [-]", (slots, 1), domain=self.domain)
         mesh.Add_Quadrature_Field("LambdaFieldOld_coh", "Old cohesive internal variable field [-]", (slots, 1), domain=self.domain)
 
@@ -406,7 +444,12 @@ class _CohesiveViscoElasticBase(BaseModel):
 
         self.Step_u = params.Solution_Steps["u"]
         mesh.Add_Vector_TestFunction("u", params.dim, self.Step_u)
-        self._points = _DomainPoints(mesh, self.domain, self._POINT_FIELDS)
+        point_fields = self._POINT_FIELDS
+        if self.failureType == "r2_crack_frame":
+            mesh.Add_Quadrature_Field("crack_orientation", "Orientation tensor of the phase-field crack [-]", (6, 1),
+                                      domain=self.domain)
+            point_fields += ("crack_orientation",)
+        self._points = _DomainPoints(mesh, self.domain, point_fields)
 
     def _update_ip_fields(self, strain_expr) -> None:
         """PRIVATE: sample strain and d_e at the points, run the local update, write the results."""
@@ -422,7 +465,12 @@ class _CohesiveViscoElasticBase(BaseModel):
             total_arr.reshape(-1, 6)[:, (2, 3, 4)] = 0.0
 
         # Creep and cohesive strain solved together in one local problem per point
-        self._update_cve_state(total_arr, self.params.dt, damage, *state)
+        crack = {}
+        if self.failureType == "r2_crack_frame":
+            self._orientation_expr = self._points.interpolate("crack_orientation", self.orientation,
+                                                              self._orientation_expr)
+            crack["orientation"] = self._points.gather("crack_orientation")[0].reshape(-1, 6)
+        self._update_cve_state(total_arr, self.params.dt, damage, *state, **crack)
         values = dict(zip(names, arrays))
         values["etaNorm"] = np.linalg.norm(values["eta"].reshape(-1, 6), axis=1)
         self._points.scatter(values)

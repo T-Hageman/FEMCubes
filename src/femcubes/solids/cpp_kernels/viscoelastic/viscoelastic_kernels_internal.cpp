@@ -211,10 +211,20 @@ IPResult update_ip_state(const MaterialParams& mp,
     if (DamMaterial) {
         sigma_trial *= dam;
     }
-    double f_trial     = compute_yield_function(sigma_trial, mp.true_2d).f;
+    const YieldFunction yield_trial = compute_yield_function(sigma_trial, mp.true_2d);
+    double f_trial     = yield_trial.f;
 
-    // Below yield: elastic return
-    if (f_trial < 1.0e-6) {
+    // The local residual is in Pa. Its absolute tolerance follows the trial stress, as in the split kernel.
+    constexpr double RTOL      = 1.0e-9;
+    const     double ATOL      = 1.0e-11 * sigma_trial.norm();
+
+    // Creep multiplier of the step at the trial stress
+    double Lambda_init = dt * std::pow(f_trial / mp.viscosity, mp.n_exp);
+
+    // Below yield, or creep that changes the stress by less than the tolerance: elastic return, with the stress,
+    // creep strain and tangent of the same (creep-free) state
+    if (f_trial < 1.0e-6
+        || Lambda_init * (mp.D_el * yield_trial.df).norm() * (DamMaterial ? dam : 1.0) <= ATOL) {
         IPResult r;
         r.stress         = sigma_trial;
         r.strain_p       = ep_old_2d;
@@ -226,13 +236,10 @@ IPResult update_ip_state(const MaterialParams& mp,
     // --- Initialise Newton state from analytic estimate ---
     Vec7 state;
     state.segment<6>(0) = sigma_trial;
-    double Lambda_init  = dt * std::pow(f_trial / mp.viscosity, mp.n_exp);
-    state(6)            = std::max(Lambda_init, LAMBDA_MIN);
+    state(6)            = Lambda_init;
 
     // --- Newton loop ---
     constexpr int    MAX_ITERS = 100;
-    constexpr double RTOL      = 1.0e-9;
-    const     double ATOL      = 1.0e-9 * (mp.lame + 2.0 * mp.shear);
     bool converged             = false;
 
     KFCResult sys  = assemble_local_KF(mp, DamMaterial, dam, state, total_strain, ep_old, dt);
@@ -255,7 +262,6 @@ IPResult update_ip_state(const MaterialParams& mp,
         //     ls = std::min(std::max(-e0 / denom, 0.1), 1.0);
 
         state    = state + ls * delta;
-        // state(6) = std::max(state(6), LAMBDA_MIN);  // clamp Lambda
 
         sys = assemble_local_KF(mp, DamMaterial, dam, state, total_strain, ep_old, dt);
 

@@ -20,9 +20,10 @@ class _NewtonTrustRegion(_StepSolverBase):
 
         Uses the exact, possibly nonsymmetric Jacobian. The Cauchy direction
         is based on J.T*F, so no elastic-energy potential is assumed. With
-        line_search=False this delegates to ordinary full-step Newton.
+        line_search=False, or the step's line search "None", this delegates to
+        ordinary full-step Newton.
         """
-        if not self.LineSearch:
+        if self._line_search_type(step) == "None":
             return self.solve_innerstep_newton(step, residual_scale)
         K, F = self.physics.Get_Kmat_Fvec(step)
         self._initialize_solver(F, step)
@@ -32,6 +33,7 @@ class _NewtonTrustRegion(_StepSolverBase):
         radius = None
         final_residual = np.inf
         best = _BestIterate()
+        initial_norm = None
         try:
             for iteration in range(self.max_iterations):
                 started = time.time()
@@ -40,8 +42,9 @@ class _NewtonTrustRegion(_StepSolverBase):
                 self._record_field_updates(workspace.du, step)
                 radius = self._perform_newton_trust_step(K, F, workspace.du, scaling, radius, step)
                 K, F = self.physics.Get_Kmat_Fvec(step)
-                residual = self._check_innerstep_convergence(F, step, iteration, residual_scale, started)
+                residual = self._check_innerstep_convergence(F, step, iteration, residual_scale, started, initial_norm)
                 final_residual = residual.norm
+                initial_norm = residual.norm if initial_norm is None else initial_norm
                 if residual.converged:
                     mprint(f"\t\tConverged in {iteration+1} iterations!")
                     return
@@ -89,7 +92,8 @@ class _NewtonTrustRegion(_StepSolverBase):
             K.mult(cauchy, action)
             denominator = action.dot(action)
             if not np.isfinite(denominator) or denominator <= 0.0:
-                self._perform_residual_backtracking(base, newton_direction, step, residual_evaluator, update_solution)
+                self._run_line_search("Backtracking", base, newton_direction, step, evaluate=residual_evaluator,
+                                      update=update_solution, limited=False)
                 return radius
             gradient.copy(result=cauchy)
             cauchy.scale(-gradient.dot(gradient)/denominator)

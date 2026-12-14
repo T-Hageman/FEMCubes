@@ -31,7 +31,7 @@ def test_standard_j2_cohesive_kernel_reproduces_glen_flow_without_fracture():
     stress = np.zeros(6)
     CohesiveViscoElasticKernels(
         1.0e9, 1.0e9, 5.0e8, eta_vp, n_exp,
-        1.0e12, 1.0e12, 1.0, 0.0, 1.0e12, 1.0e-3, "r2", False,
+        1.0e12, 1.0e12, 1.0, 0.0, 1.0e12, 1.0e-3, "r2_coaxial", False,
     )(
         np.array([1.0e-3, -4.0e-4, 0.0, 2.0e-4, 0.0, 0.0]),
         10.0,
@@ -71,7 +71,7 @@ def _make_kernel(
         0.0,
         f_s,
         1.0e-3,
-        "r2",
+        "r2_coaxial",
         plane_stress,
         true_2d,
     )
@@ -159,7 +159,7 @@ def _assert_strict_ice_residual(
     )
     strain = np.asarray(strain, dtype=float)
     strain_v_old = np.asarray(strain_v_old, dtype=float)
-    nl_c = 2 if failure_type in {"r1", "r2_2L", "r2_2L_DP", "r1_DP"} else 1
+    nl_c = 2 if failure_type in {"r1", "r2_voldev", "r2_voldev_DP", "r1_DP"} else 1
     kf = kernel.inspect_kf(
         strain,
         np.zeros(6),
@@ -279,7 +279,7 @@ def test_cve_true_2d_rejects_plane_stress_combination():
 
 def test_cve_variable_properties_true_2d_zero_fills_out_of_plane_components():
     kernel = CohesiveViscoElasticKernelsVariableProps(
-        1.0, 1.0e12, 1.0, 0.0, 1.0e12, 1.0e-3, "r2", False, True
+        1.0, 1.0e12, 1.0, 0.0, 1.0e12, 1.0e-3, "r2_coaxial", False, True
     )
     strain = np.asarray([1.0e-3, -2.0e-4, 3.0e-3, 4.0e-3, -5.0e-3, 6.0e-4])
     stress = np.zeros(6)
@@ -326,14 +326,14 @@ def test_cve_plane_strain_r1_active_set_stall_recovers():
     _assert_strict_ice_residual("r1", strain, 1.0e-10, 1.0, strain_v_old)
 
 
-def test_cve_plane_strain_r2_dp_residual_damage_stall_recovers():
+def test_cve_plane_strain_r2_coaxial_dp_residual_damage_stall_recovers():
     strain = np.asarray([-2.182178902359924e-4, 5.45544725589981e-5, 0.0, 0.0, 0.0, -1.091089451179962e-4])
-    outputs = _run_ice_case("r2_DP", strain, 1.0e-10, 1.0e-4, np.zeros(6))
+    outputs = _run_ice_case("r2_coaxial_DP", strain, 1.0e-10, 1.0e-4, np.zeros(6))
 
     for output in outputs:
         assert np.isfinite(output).all()
     _assert_strict_ice_residual(
-        "r2_DP", strain, 1.0e-10, 1.0e-4, np.zeros(6)
+        "r2_coaxial_DP", strain, 1.0e-10, 1.0e-4, np.zeros(6)
     )
 
 
@@ -341,12 +341,12 @@ def test_cve_plane_strain_r2_large_dt_continuation_recovers():
     strain = np.asarray([7.071067811865475e-2, 7.071067811865475e-2, 0.0, 0.0, 0.0, 0.0])
     strain_v_old = -0.5 * strain
     strain_v_old[2] = -(strain_v_old[0] + strain_v_old[1])
-    outputs = _run_ice_case("r2", strain, 1.0e-4, 1.0, strain_v_old)
+    outputs = _run_ice_case("r2_coaxial", strain, 1.0e-4, 1.0, strain_v_old)
 
     for output in outputs:
         assert np.isfinite(output).all()
     _assert_strict_ice_residual(
-        "r2", strain, 1.0e-4, 1.0, strain_v_old
+        "r2_coaxial", strain, 1.0e-4, 1.0, strain_v_old
     )
 
 
@@ -354,13 +354,13 @@ def test_cve_plane_strain_r2_large_dt_continuation_recovers():
     ("plane_stress", "true_2d"),
     [(False, False), (True, False), (False, True)],
 )
-def test_cve_r2_2l_active_volumetric_and_deviatoric_modes_remain_finite(
+def test_cve_r2_voldev_active_volumetric_and_deviatoric_modes_remain_finite(
     plane_stress, true_2d
 ):
     """The split r2 criterion updates both cohesive modes without NaN output."""
     strain = np.asarray([2.0e-3, 4.0e-4, 0.0, 0.0, 0.0, 7.0e-4])
     outputs = _run_ice_case(
-        "r2_2L", strain, 1.0, 1.0, np.zeros(6),
+        "r2_voldev", strain, 1.0, 1.0, np.zeros(6),
         plane_stress=plane_stress, true_2d=true_2d,
     )
 
@@ -376,16 +376,16 @@ def test_cve_r2_2l_active_volumetric_and_deviatoric_modes_remain_finite(
     ("plane_stress", "true_2d"),
     [(False, False), (True, False), (False, True)],
 )
-def test_cve_r2_2l_active_modes_satisfy_strict_local_residual(plane_stress, true_2d):
+def test_cve_r2_voldev_active_modes_satisfy_strict_local_residual(plane_stress, true_2d):
     """The split r2 criterion should satisfy the normal local residual contract."""
     strain = np.asarray([2.0e-3, 4.0e-4, 0.0, 0.0, 0.0, 7.0e-4])
     _assert_strict_ice_residual(
-        "r2_2L", strain, 1.0, 1.0, np.zeros(6),
+        "r2_voldev", strain, 1.0, 1.0, np.zeros(6),
         plane_stress=plane_stress, true_2d=true_2d,
     )
 
 
-def test_cve_r2_2l_high_damage_compressive_penalty_retains_deviatoric_precision():
+def test_cve_r2_voldev_high_damage_compressive_penalty_retains_deviatoric_precision():
     """A trace penalty must not contaminate the orthogonal cohesive mode."""
     f_t = 0.2e6
     f_s = 5.0e6
@@ -402,7 +402,7 @@ def test_cve_r2_2l_high_damage_compressive_penalty_retains_deviatoric_precision(
     kernel = CohesiveViscoElasticKernels(
         ICE_BULK, ICE_LAME, ICE_SHEAR, ICE_VISCOSITY, 3.0,
         f_t, f_s, 1.0, ICE_DP_PHI, f_s,
-        kappa, "r2_2L", False,
+        kappa, "r2_voldev", False,
     )
 
     stress = np.zeros(6)
@@ -457,7 +457,7 @@ def test_cve_previous_converged_state_restart_matches_cold_solution(plane_stress
     kernel = CohesiveViscoElasticKernels(
         ICE_BULK, ICE_LAME, ICE_SHEAR, ICE_VISCOSITY, 3.0,
         0.2e6, 5.0e6, 1.0, ICE_DP_PHI, 5.0e6,
-        1.0e-6, "r2_2L", plane_stress,
+        1.0e-6, "r2_voldev", plane_stress,
     )
 
     def evaluate(strain, state=None):
@@ -504,29 +504,29 @@ def test_cve_previous_converged_state_restart_matches_cold_solution(plane_stress
         )
 
 
-def test_cve_plane_strain_r2_dp_coupled_continuation_recovers():
+def test_cve_plane_strain_r2_coaxial_dp_coupled_continuation_recovers():
     strain = np.asarray([0.0, -1.0e-5, 0.0, 0.0, 0.0, 0.0])
     strain_v_old = np.asarray([0.0, 2.5e-6, -2.5e-6, 0.0, 0.0, 0.0])
-    outputs = _run_ice_case("r2_DP", strain, 1.0, 1.0e-4, strain_v_old)
+    outputs = _run_ice_case("r2_coaxial_DP", strain, 1.0, 1.0e-4, strain_v_old)
 
     for output in outputs:
         assert np.isfinite(output).all()
     _assert_strict_ice_residual(
-        "r2_DP", strain, 1.0, 1.0e-4, strain_v_old
+        "r2_coaxial_DP", strain, 1.0, 1.0e-4, strain_v_old
     )
 
 
-def test_cve_plane_stress_r2_dp_large_dt_coupled_continuation_recovers():
+def test_cve_plane_stress_r2_coaxial_dp_large_dt_coupled_continuation_recovers():
     strain = np.asarray([-1.0e-2, 0.0, 0.0, 0.0, 0.0, 0.0])
     strain_v_old = np.asarray([-5.0e-3, 0.0, 5.0e-3, 0.0, 0.0, 0.0])
     outputs = _run_ice_case(
-        "r2_DP", strain, 3600.0, 1.0e-4, strain_v_old, plane_stress=True,
+        "r2_coaxial_DP", strain, 3600.0, 1.0e-4, strain_v_old, plane_stress=True,
     )
 
     for output in outputs:
         assert np.isfinite(output).all()
     _assert_strict_ice_residual(
-        "r2_DP",
+        "r2_coaxial_DP",
         strain,
         3600.0,
         1.0e-4,
@@ -676,7 +676,7 @@ def test_cve_plane_stress_below_strength_r1_dp_remains_cohesively_elastic():
     np.testing.assert_allclose(near_zero_lambda_c, 0.0, atol=1.0e-12)
 
 
-def test_cve_plane_stress_r2_dp_tiny_dt_active_set_stall_stays_finite():
+def test_cve_plane_stress_r2_coaxial_dp_tiny_dt_active_set_stall_stays_finite():
     youngs = 9.5e9
     poisson = 0.35
     shear = youngs / (2.0 * (1.0 + poisson))
@@ -687,7 +687,7 @@ def test_cve_plane_stress_r2_dp_tiny_dt_active_set_stall_stays_finite():
     kernel = CohesiveViscoElasticKernels(
         bulk, lame, shear, viscosity, 3.0,
         0.4e6, 1.0e6, 1.0, dp_phi, 9.0e6,
-        1.0e-4, "r2_DP", True,
+        1.0e-4, "r2_coaxial_DP", True,
     )
 
     strain = np.asarray([-4.73981e-6, -6.51825e-6, 0.0, 0.0, 0.0, -2.95645e-6])
@@ -734,7 +734,7 @@ def test_cve_variable_properties_match_independent_constant_property_updates():
     }
 
     variable_kernel = CohesiveViscoElasticKernelsVariableProps(
-        1.0, 1.0e12, 1.0, 0.0, 1.0e12, 1.0e-3, "r2", False
+        1.0, 1.0e12, 1.0, 0.0, 1.0e12, 1.0e-3, "r2_coaxial", False
     )
     variable_kernel(
         strains.ravel(),
@@ -771,7 +771,7 @@ def test_cve_variable_properties_match_independent_constant_property_updates():
             0.0,
             1.0e12,
             1.0e-3,
-            "r2",
+            "r2_coaxial",
             False,
         )
         strain_ip = np.asarray(
@@ -811,7 +811,7 @@ def test_cve_variable_properties_match_independent_constant_property_updates():
 
 def test_cve_variable_properties_require_one_value_per_ip():
     kernel = CohesiveViscoElasticKernelsVariableProps(
-        1.0, 1.0e12, 1.0, 0.0, 1.0e12, 1.0e-3, "r2", False
+        1.0, 1.0e12, 1.0, 0.0, 1.0e12, 1.0e-3, "r2_coaxial", False
     )
 
     with np.testing.assert_raises_regex(ValueError, "one value per integration point"):

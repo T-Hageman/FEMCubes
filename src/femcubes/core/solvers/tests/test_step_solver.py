@@ -70,6 +70,7 @@ class _DummyMesh:
 class _DummyPhysics:
     def __init__(self):
         self.mesh = _DummyMesh()
+        self.models = {}
 
     def Get_Kmat_Fvec(self, step):
         return _ScalarMatrix(), _DummyVec(-4.0)
@@ -165,6 +166,7 @@ class _ScalarMatrix:
 class _SequencePhysics:
     def __init__(self, steps, residuals):
         self.mesh = _DummyMesh()
+        self.models = {}
         self._steps = steps
         self._residuals = list(residuals)
         self.kf_assemblies = 0
@@ -322,6 +324,7 @@ class TestStepSolverPublicApi:
 
         assert alpha == pytest.approx(0.5)
         assert updates == [(-1.0, 3), (0.5, 3)]
+        assert solver.last_line_search_outcome == step_solver_module.LineSearchOutcome(0.5, 0, True, "Wolfe")
 
     def test_lbfgs_line_search_accepts_tighter_recovery_tolerance(self):
         physics = _SequencePhysics(steps=1, residuals=[0.5, 0.0])
@@ -427,9 +430,11 @@ class TestStepSolverPublicApi:
                 _ControlledNormVec(1.5, 1.5),
             ],
         )
-        solver = StepSolver(_Params(), physics)
+        class _GrowthParams(_Params):
+            Step_Line_Searches = {0: {"Type": "Wolfe", "Max_Residual_Growth": 1.0}}
+
+        solver = StepSolver(_GrowthParams(), physics)
         solver.LineSearch_Lims = [0.25, 1.0]
-        solver.LBFGS_LineSearch_MaxResidualGrowth = 1.0
         updates = []
         solver._update_solution = lambda du, step: updates.append(
             (du.value, step)
@@ -438,11 +443,11 @@ class TestStepSolverPublicApi:
         alpha = solver.Perform_LBFGS_LineSearch(
             _ControlledNormVec(2.0, 2.0),
             _ResidualVec(-1.0),
-            step=3,
+            step=0,
         )
 
         assert alpha == pytest.approx(0.5)
-        assert updates == [(-1.0, 3), (0.5, 3)]
+        assert updates == [(-1.0, 0), (0.5, 0)]
         output = capsys.readouterr().out
         assert "Accepted alpha = 0.500000" in output
         assert "Accepted boundary alpha" not in output
@@ -451,20 +456,22 @@ class TestStepSolverPublicApi:
         self, capsys
     ):
         physics = _SequencePhysics(steps=1, residuals=[0.75, 2.0])
-        solver = StepSolver(_Params(), physics)
-        solver.LineSearch_Lims = [0.25, 4.0]
-        solver.LBFGS_LineSearch_Tolerance = 0.1
+
+        class _TightParams(_Params):
+            Step_Line_Searches = {0: {"Type": "Wolfe", "Tolerance": 0.1, "Limits": [0.25, 4.0]}}
+
+        solver = StepSolver(_TightParams(), physics)
         updates = []
         solver._update_solution = lambda du, step: updates.append(
             (du.value, step)
         )
 
         alpha = solver.Perform_LBFGS_LineSearch(
-            _ResidualVec(1.0), _ResidualVec(-1.0), step=3
+            _ResidualVec(1.0), _ResidualVec(-1.0), step=0
         )
 
         assert alpha == pytest.approx(1.0)
-        assert updates == [(-1.0, 3), (-1.0, 3), (1.0, 3)]
+        assert updates == [(-1.0, 0), (-1.0, 0), (1.0, 0)]
         assert physics.f_assemblies == 2
         assert (
             "Accepted lowest-residual curvature alpha = 1.000000"
@@ -616,10 +623,7 @@ class TestStepSolverPublicApi:
         ]
         assert calls[0][2] is calls[1][2]
 
-    @pytest.mark.parametrize("solver_method", ["Newton", "LBFGS"])
-    def test_innerstep_solvers_share_disabled_line_search_update(
-        self, solver_method
-    ):
+    def test_line_search_none_applies_the_full_direction(self):
         solver = StepSolver(_Params(), _DummyPhysics())
         solver.LineSearch = False
         updates = []
@@ -628,12 +632,7 @@ class TestStepSolverPublicApi:
             lambda du, step: updates.append((du, step))
         )
 
-        alpha = solver._apply_innerstep_line_search(
-            solver_method,
-            _ResidualVec(3.0),
-            direction,
-            step=4,
-        )
+        alpha = solver._run_line_search("None", _ResidualVec(3.0), direction, step=4)
 
         assert alpha == pytest.approx(1.0)
         assert updates == [(direction, 4)]
@@ -1074,6 +1073,81 @@ class TestStepSolverPublicApi:
         assert outcome.alpha == 0.5
         assert outcome.nonfinite_trials == 0
         assert outcome.merit_decreased is True
+
+    def test_solve_step_rejects_a_non_finite_post_pass_residual(self):
+        # Each inner step converges, but the post-pass residual of step 0, evaluated with the state the other step
+        # reached, is NaN (a material point failed): the step must fail, not be retained by the single pass.
+        inner = [1.0, 1.0e-14, 1.0, 1.0e-14]
+        physics = _SequencePhysics(steps=2, residuals=inner + [float("nan"), 1.0e-14])
+
+        class _SinglePassParams(_SequenceParams):
+            n_passes = 1
+            rel_tol = 1.0e-12
+            abs_tol = 1.0e-12
+            DEBUG_PRINT_TIMING = False
+
+        solver = StepSolver(_SinglePassParams(), physics)
+        solver._initialize_solver = lambda F, step: None
+        solver._solve_linear_system = lambda K, F, step: SolverWorkspace(
+            signature=("LU", (1, 1), 1, 1, "aij"), ksp=None, du=_ResidualVec(1.0), rhs=None,
+        )
+
+        with pytest.raises(RuntimeError, match="Post-pass residual of staggered step 0 is not finite"):
+            solver.Solve_Step()
+
+    @pytest.mark.parametrize("first_pass_residual", [0.0, 1.0e-11])
+    def test_divergence_of_a_later_pass_is_judged_within_its_own_solve(self, first_pass_residual, capsys):
+        # Step 1 has nothing to solve in pass 1 (residual zero or round-off, which becomes the reference of rel_tol).
+        # In pass 2 its solve starts at 68 and falls to 2.8 and then converges: far above 1e4 times the first-pass
+        # reference, but converging, so it must not be declared diverged.
+        pass_1 = [1.0, 1.0e-11, first_pass_residual, first_pass_residual, 1.0e-11, 1.0]
+        pass_2 = [1.0e-11, 1.0e-11, 1.0, 68.0, 2.8, 1.0e-11, 1.0e-11, 1.0e-11]
+        physics = _SequencePhysics(steps=2, residuals=pass_1 + pass_2)
+
+        class _LaterPassParams(_SequenceParams):
+            max_it = 3
+            rel_tol = 1.0e-12
+            abs_tol = 1.0e-10
+            DEBUG_PRINT_TIMING = False
+
+        solver = StepSolver(_LaterPassParams(), physics)
+        solver._initialize_solver = lambda F, step: None
+        solver._solve_linear_system = lambda K, F, step: SolverWorkspace(
+            signature=("LU", (1, 1), 1, 1, "aij"), ksp=None, du=_ResidualVec(1.0), rhs=None,
+        )
+
+        solver.Solve_Step()
+
+        output = capsys.readouterr().out
+        assert "Diverging residual" not in output
+        assert "Converged in 3 iterations!" in output
+        assert "All staggered steps converged after post-pass check" in output
+
+    @pytest.mark.parametrize("residuals", [
+        # pass 1: step 1 grows from 1 to 2e4 within its solve
+        [1.0, 1.0e-11, 1.0, 1.0, 2.0e4],
+        # pass 2: step 1 grows from 1 to 2e4 within its solve, which is far below 1e4 times its first-pass reference 1e6
+        [1.0, 1.0e-11, 1.0, 1.0e6, 1.0e-11, 1.0e-11, 1.0, 1.0e-11, 1.0e-11, 1.0, 1.0, 2.0e4],
+    ], ids=["first_pass", "later_pass"])
+    def test_a_solve_whose_residual_grows_by_more_than_1e4_diverges(self, residuals, capsys):
+        physics = _SequencePhysics(steps=2, residuals=residuals)
+
+        class _DivergingParams(_SequenceParams):
+            max_it = 3
+            rel_tol = 1.0e-12
+            abs_tol = 1.0e-10
+            DEBUG_PRINT_TIMING = False
+
+        solver = StepSolver(_DivergingParams(), physics)
+        solver._initialize_solver = lambda F, step: None
+        solver._solve_linear_system = lambda K, F, step: SolverWorkspace(
+            signature=("LU", (1, 1), 1, 1, "aij"), ksp=None, du=_ResidualVec(1.0), rhs=None,
+        )
+
+        with pytest.raises(RuntimeError, match="Staggered step 1 diverged after 2 iterations"):
+            solver.Solve_Step()
+
+        assert "Diverging residual in step 1" in capsys.readouterr().out
 
     def test_solve_step_aborts_when_staggered_passes_stagnate(self, capsys):
         # Per pass: each inner step assembles once before and once after its
@@ -1529,6 +1603,68 @@ class TestPositiveFields:
         assert residual().norm() < F0.norm()
         assert mesh.fields["C"].x.array[0] > 0.0
 
+    def test_backtracking_along_a_capped_step_reaches_short_steps(self):
+        # F = (C - 1, 1 - E + 2e3 E^2): the Newton step moves E by 1, a thousand times its cap of 1e-3, and the merit
+        # rises along the capped step (E = 1e-3) but falls for E < 5e-4. The trial steps must scale with alpha;
+        # capping alpha du instead would make every trial the capped step.
+        from petsc4py import PETSc
+
+        mesh = _TwoFieldMesh(C=[1.0], E=[0.0])
+
+        def vector(values):
+            vec = PETSc.Vec().createSeq(len(values))
+            vec.setArray(values)
+            return vec
+
+        def residual(step=0):
+            C, E = mesh.fields["C"].x.array[0], mesh.fields["E"].x.array[0]
+            return vector([C - 1.0, 1.0 - E + 2.0e3 * E**2])
+
+        physics = _DummyPhysics()
+        physics.mesh = mesh
+        physics.Get_Fvec = residual
+
+        class _CapParams(_Params):
+            line_search = True
+            Max_Field_Update = {"E": 1.0e-3}
+            line_search_lims = [1.0e-2, 1.0]
+
+        solver = StepSolver(_CapParams(), physics)
+        F0 = residual()
+        alpha = solver.Perform_LineSearch(F0, vector([0.0, 1.0]), 0)
+
+        assert alpha == 0.25
+        assert solver.last_line_search_outcome.merit_decreased is True
+        assert mesh.fields["E"].x.array[0] == pytest.approx(0.25 * np.tanh(1000.0) / 1000.0, rel=1e-12)
+        assert residual().norm() < F0.norm()
+
+    @pytest.mark.parametrize("fields, alpha", [({"Max_Field_Update": {"E": 0.2}}, 1.0),
+                                               ({"Positive_Fields": ["C"]}, 0.37),
+                                               ({"Positive_Fields": ["C"], "Max_Field_Update": {"E": 0.2}}, 1.0)])
+    def test_trial_increments_of_the_full_step_and_without_a_cap_are_unchanged(self, fields, alpha):
+        # The limited search path forms the trial increment alpha du, scales it by the cap factor of the full
+        # direction and limits it at the base state: for alpha = 1, and for any alpha without a cap, this must be
+        # exactly the limited update of alpha du.
+        from petsc4py import PETSc
+
+        mesh = _TwoFieldMesh(C=[1.0, 2.0e-3, 0.5], E=[0.0, 0.1])
+        physics = _DummyPhysics()
+        physics.mesh = mesh
+        params = _Params()
+        for name, value in fields.items():
+            setattr(params, name, value)
+        solver = StepSolver(params, physics)
+        du = PETSc.Vec().createWithArray(np.array([-0.7, -5.0e-3, 0.3, 3.0, -1.0]))
+
+        through_path = du.copy()
+        through_path.scale(alpha)
+        solver._capped_path_limit(du, 0)(through_path, 0)
+        direct = du.copy()
+        direct.scale(alpha)
+        solver._limit_positive_update(direct, 0)
+
+        assert np.array_equal(through_path.getArray(), direct.getArray())
+
     def test_a_field_cannot_be_positive_and_fraction(self):
         physics = _DummyPhysics()
         physics.mesh = _TwoFieldMesh(C=[0.5], E=[0.0])
@@ -1604,6 +1740,422 @@ class TestPositiveFields:
 
         with pytest.raises(ValueError, match="theta"):
             StepSolver(_UnknownField(), physics)
+
+
+class _MethodsParams(_Params):
+    """Four steps, one per method."""
+    Solution_Steps = {"a": 0, "b": 1, "c": 2, "d": 3}
+    Step_Solvers = {0: "Newton", 1: "NewtonTrustRegion", 2: "NewtonContinuation", 3: "LBFGS"}
+    n_passes = 1
+
+
+class TestStepLineSearches:
+    """``Step_Line_Searches``: the search of each staggered step and its options."""
+
+    def test_steps_without_an_entry_use_the_search_of_their_method(self):
+        solver = StepSolver(_MethodsParams(), _DummyPhysics())
+        assert [solver._line_search_type(step) for step in range(4)] == ["Backtracking", "TrustRegion", "TrustRegion", "Wolfe"]
+
+        class _Off(_MethodsParams):
+            line_search = False
+
+        solver = StepSolver(_Off(), _DummyPhysics())
+        assert [solver._line_search_type(step) for step in range(4)] == ["None"] * 4
+
+    @pytest.mark.parametrize("entries, match", [
+        ({1: "Backtracking"}, "globalization of this method"),
+        ({2: "Wolfe"}, "globalization of this method"),
+        ({3: "Backtracking"}, "descent direction of the energy"),
+        ({0: "Armijo"}, "Unknown line search 'Armijo'"),
+        ({0: {"Type": "Wolfe", "c2": 0.5}}, r"Unknown options \['c2'\] of the line search 'Wolfe'"),
+        ({0: {"Type": "Backtracking", "Tolerance": 0.5}}, r"its options are \['Limits'\]"),
+        ({0: {"Type": "None", "Limits": [0.1, 1.0]}}, "its options are none"),
+        ({0: {"Tolerance": 0.5}}, "needs its search under 'Type'"),
+        ({4: "None"}, r"unknown step numbers: \[4\]"),
+        ({0: {"Type": "Wolfe", "Tolerance": 1.5}}, r"must lie in \(0, 1\)"),
+        ({0: {"Type": "Wolfe", "Max_Trials": 0}}, "positive integer"),
+        ({0: {"Type": "Wolfe", "Max_Residual_Growth": -1.0}}, "positive number"),
+        ({0: {"Type": "Backtracking", "Limits": [0.5, 0.1]}}, "alpha_min <= alpha_max"),
+    ])
+    def test_invalid_entries_are_rejected_with_the_reason(self, entries, match):
+        class _Configured(_MethodsParams):
+            Step_Line_Searches = entries
+
+        with pytest.raises(ValueError, match=match):
+            StepSolver(_Configured(), _DummyPhysics())
+
+    def test_an_entry_of_another_type_is_rejected(self):
+        class _Configured(_MethodsParams):
+            Step_Line_Searches = {0: 1.0}
+
+        with pytest.raises(TypeError, match="search name or a dictionary"):
+            StepSolver(_Configured(), _DummyPhysics())
+
+    def test_a_search_with_line_search_false_is_a_contradiction(self):
+        class _Configured(_MethodsParams):
+            line_search = False
+            Step_Line_Searches = {0: "Backtracking", 3: "None"}
+
+        with pytest.raises(ValueError, match="line_search is False"):
+            StepSolver(_Configured(), _DummyPhysics())
+
+    def test_wolfe_is_not_offered_for_a_newton_step_with_update_limits(self):
+        physics = _DummyPhysics()
+        physics.mesh = _TwoFieldMesh(C=[1.0], E=[0.0])
+
+        class _Configured(_Params):
+            Positive_Fields = ["C"]
+            Step_Line_Searches = {0: "Wolfe"}
+
+        with pytest.raises(ValueError, match="update limits"):
+            StepSolver(_Configured(), physics)
+
+    @pytest.mark.parametrize("name, option", [("LBFGS_LineSearch_MaxIter", "Max_Trials"),
+                                              ("LBFGS_LineSearch_Tolerance", "Tolerance"),
+                                              ("LBFGS_LineSearch_MaxResidualGrowth", "Max_Residual_Growth")])
+    def test_removed_wolfe_parameters_point_to_the_step_options(self, name, option):
+        params = _Params()
+        setattr(params, name, 1.0)
+        with pytest.raises(ValueError, match=f"were removed.*Step_Line_Searches.*{name} -> '{option}'"):
+            StepSolver(params, _DummyPhysics())
+
+    def test_the_options_of_a_step_reach_its_wolfe_search(self):
+        # One trial only: the first trial has no positive curvature, so the search ends at alpha_min of its limits.
+        physics = _SequencePhysics(steps=1, residuals=[3.0, 2.5])
+
+        class _Configured(_Params):
+            Step_Line_Searches = {0: {"Type": "Wolfe", "Max_Trials": 1, "Limits": [0.125, 1.0]}}
+
+        solver = StepSolver(_Configured(), physics)
+        solver._update_solution = lambda du, step: None
+
+        alpha = solver.Perform_LBFGS_LineSearch(_ResidualVec(2.0), _ResidualVec(-1.0), step=0)
+
+        assert alpha == pytest.approx(0.125)
+        assert physics.f_assemblies == 1
+        assert solver.last_line_search_outcome.search == "Wolfe"
+
+    def test_newton_with_wolfe_runs_the_wolfe_search(self):
+        physics = _SequencePhysics(steps=1, residuals=[0.0])
+
+        class _Configured(_Params):
+            Step_Line_Searches = {0: {"Type": "Wolfe", "Limits": [0.25, 1.0]}}
+
+        solver = StepSolver(_Configured(), physics)
+        updates = []
+        solver._update_solution = lambda du, step: updates.append((du.value, step))
+
+        alpha = solver.Perform_LineSearch(_ResidualVec(2.0), _ResidualVec(-1.0), step=0)
+
+        assert alpha == pytest.approx(1.0)                  # psi(1) = 0 meets the curvature tolerance at once
+        assert updates == [(-1.0, 0)]
+        assert solver.last_line_search_outcome.search == "Wolfe"
+
+    def test_newton_with_wolfe_falls_back_to_backtracking_without_descent(self, capsys):
+        physics = _SequencePhysics(steps=1, residuals=[4.0, 0.5])
+
+        class _Configured(_Params):
+            Step_Line_Searches = {0: "Wolfe"}
+
+        solver = StepSolver(_Configured(), physics)
+        updates = []
+        solver._update_solution = lambda du, step: updates.append((du.value, step))
+
+        alpha = solver.Perform_LineSearch(_ResidualVec(1.0), _ResidualVec(2.0), step=0)   # F . du = 2 > 0
+
+        assert alpha == 0.5
+        assert updates == [(2.0, 0), (-1.0, 0)]
+        assert solver.last_line_search_outcome.search == "Backtracking"
+        assert "Not a descent direction" in capsys.readouterr().out
+
+    def test_none_in_one_step_takes_the_full_step_there_only(self):
+        class _Configured(_SequenceParams):
+            n_passes = 1
+            line_search = True
+            Step_Line_Searches = {1: "None"}
+
+        physics = _SequencePhysics(steps=2, residuals=[0.0] * 8)
+        solver = StepSolver(_Configured(), physics)
+        searched, updated = [], []
+        solver._initialize_solver = lambda F, step: None
+        solver._solve_linear_system = lambda K, F, step: SolverWorkspace(
+            signature=("LU", (1, 1), 1, 1, "aij"), ksp=None, du=_ResidualVec(2.0), rhs=None)
+        solver.Perform_LineSearch = lambda F_old, du, step: searched.append(step) or 1.0
+        solver._update_solution = lambda du, step: updated.append(step)
+
+        solver.Solve_Step()
+
+        assert searched == [0]
+        assert updated == [1]
+
+    @pytest.mark.parametrize("method", ["NewtonTrustRegion", "NewtonContinuation"])
+    def test_none_for_a_trust_region_method_is_full_step_newton(self, method):
+        class _Configured(_Params):
+            Step_Solvers = {0: method}
+            Step_Line_Searches = {0: "None"}
+
+        solver = StepSolver(_Configured(), _SequencePhysics(steps=1, residuals=[]))
+        calls = []
+        solver.solve_innerstep_newton = lambda step, residual_scale: calls.append(step)
+
+        getattr(solver, {"NewtonTrustRegion": "solve_innerstep_newton_trust_region",
+                         "NewtonContinuation": "solve_innerstep_newton_continuation"}[method])(0, np.full(1, np.nan))
+
+        assert calls == [0]
+
+    def test_none_for_lbfgs_takes_the_full_step(self):
+        class _Configured(_Params):
+            Step_Solvers = {0: "LBFGS"}
+            Step_Line_Searches = {0: "None"}
+            max_it = 2
+
+        physics = _SequencePhysics(steps=1, residuals=[2.0, 1.0, 0.0, 0.0])
+        solver = StepSolver(_Configured(), physics)
+        solver._initialize_solver = lambda F, step: None
+        solver._solve_linear_system = lambda K, F, step: SolverWorkspace(
+            signature=("LU", (1, 1), 1, 1, "aij"), ksp=None, du=_ResidualVec(-F.value), rhs=None)
+        solver.Perform_LBFGS_LineSearch = lambda *args, **kwargs: pytest.fail("the Wolfe search ran")
+
+        solver.Solve_Step()
+
+        assert physics.f_assemblies == 3
+
+
+class _LineEnergyPhysics:
+    """Test-only physics on ``_TwoFieldMesh``: the residual is ``scale`` times the gradient of an energy of the field
+    values, assembled in the core's convention for incremental Dirichlet conditions: rows ``dirichlet`` hold the
+    mismatch ``u - target`` (unscaled, tangent rows of the identity) and the free rows the gradient lifted with its
+    tangent at the current state."""
+
+    def __init__(self, mesh, gradient, hessian=None, dirichlet=(), target=(), scale=1.0, invalid=None):
+        self.mesh = mesh
+        self.models = {}
+        self.gradient, self.hessian = gradient, hessian
+        self.dirichlet, self.target, self.scale = np.asarray(dirichlet, dtype=int), np.asarray(target, dtype=float), scale
+        self.invalid = invalid
+        self.evaluations = 0
+
+    def state(self):
+        return np.concatenate([self.mesh.fields["C"].x.array, self.mesh.fields["E"].x.array])
+
+    def Get_Fvec(self, step=0):
+        from petsc4py import PETSc
+
+        self.evaluations += 1
+        x = self.state()
+        F = self.scale * np.array(self.gradient(x), dtype=float)
+        if self.dirichlet.size:
+            g = x[self.dirichlet] - self.target
+            free = np.setdiff1d(np.arange(x.size), self.dirichlet)
+            F[free] -= self.scale * np.asarray(self.hessian(x))[np.ix_(free, self.dirichlet)] @ g
+            F[self.dirichlet] = g
+        if self.invalid is not None and self.invalid(x):
+            F[:] = np.nan
+        vec = PETSc.Vec().createSeq(F.size)
+        vec.setArray(F)
+        return vec
+
+    def Get_Dirichlet_Rows(self, step):
+        return self.dirichlet
+
+    def newton_update(self):
+        """The Newton update of the core's system: K = [scale J_HH 0; 0 I], du = -K^-1 F."""
+        x, F = self.state(), self.Get_Fvec().getArray().copy()
+        K = self.scale * np.array(self.hessian(x), dtype=float)
+        for row in self.dirichlet:
+            K[row, :] = 0.0
+            K[:, row] = 0.0
+            K[row, row] = 1.0
+        return -np.linalg.solve(K, F)
+
+
+def _vector(values):
+    from petsc4py import PETSc
+
+    vec = PETSc.Vec().createSeq(len(values))
+    vec.setArray(np.asarray(values, dtype=float))
+    return vec
+
+
+def _exact_solver(physics, **entry):
+    class _Configured(_Params):
+        Step_Line_Searches = {0: {"Type": "Exact", **entry}}
+
+    return StepSolver(_Configured(), physics)
+
+
+class TestExactLineSearch:
+    """The ``"Exact"`` search: the root of F . p by bisection (Heinzmann et al. 2026), on the admissible line."""
+
+    # Energy sqrt(1 + E^2) + 0.1 E in E (C held at 0 by a quadratic term): its Newton update from E = 1 overshoots the
+    # minimizer E* = -0.1 / sqrt(0.99) by far, so the line minimum lies at alpha* = (1 - E*) / |du| = 0.48208...
+    @staticmethod
+    def _gradient(x):
+        return [x[0], x[1] / np.sqrt(1.0 + x[1]**2) + 0.1]
+
+    @staticmethod
+    def _hessian(x):
+        return [[1.0, 0.0], [0.0, (1.0 + x[1]**2) ** -1.5]]
+
+    def _physics(self, **kwargs):
+        return _LineEnergyPhysics(_TwoFieldMesh(C=[0.0], E=[1.0]), self._gradient, self._hessian, **kwargs)
+
+    def test_bisects_to_the_minimum_of_the_energy_along_the_newton_update(self):
+        physics = self._physics()
+        solver = _exact_solver(physics, Tolerance=1.0e-3, Limits=[1.0e-6, 1.0])
+        du = physics.newton_update()
+        alpha_star = (1.0 + 0.1 / np.sqrt(0.99)) / abs(du[1])
+
+        alpha = solver.Perform_LineSearch(physics.Get_Fvec(), _vector(du), 0)
+
+        outcome = solver.last_line_search_outcome
+        assert outcome.search == "Exact" and outcome.merit_decreased and outcome.nonfinite_trials == 0
+        assert alpha == pytest.approx(alpha_star, rel=1.0e-3)
+        assert physics.mesh.fields["E"].x.array[0] == pytest.approx(1.0 + alpha * du[1], rel=1e-12)
+
+    def test_accepts_alpha_max_without_a_sign_change_in_one_evaluation(self):
+        # A quadratic energy: the Newton update is exact, psi(1) is round-off of either sign.
+        physics = _LineEnergyPhysics(_TwoFieldMesh(C=[1.0], E=[-2.0]), lambda x: [3.0 * x[0] - x[1], x[1] - x[0] + 1.0],
+                                     lambda x: [[3.0, -1.0], [-1.0, 1.0]])
+        solver = _exact_solver(physics, Limits=[0.01, 1.0])
+        F0 = physics.Get_Fvec()
+        physics.evaluations = 0
+
+        alpha = solver.Perform_LineSearch(F0, _vector(physics.newton_update()), 0)
+
+        assert alpha == 1.0
+        assert physics.evaluations == 2                      # newton_update above plus the one trial
+        assert np.allclose(physics.Get_Fvec().getArray(), 0.0, atol=1e-12)
+
+    def test_treats_nonfinite_trials_as_beyond_the_minimum(self):
+        physics = self._physics(invalid=lambda x: x[1] < -0.5)
+        solver = _exact_solver(physics, Limits=[1.0e-6, 1.0])
+        du = physics.newton_update()
+
+        alpha = solver.Perform_LineSearch(physics.Get_Fvec(), _vector(du), 0)
+
+        outcome = solver.last_line_search_outcome
+        assert outcome.nonfinite_trials >= 1 and outcome.merit_decreased
+        assert 1.0 + alpha * du[1] > -0.5
+        assert alpha == pytest.approx((1.0 + 0.1 / np.sqrt(0.99)) / abs(du[1]), rel=2.0e-2)
+
+    def test_falls_back_to_backtracking_without_descent(self, capsys):
+        physics = self._physics()
+        solver = _exact_solver(physics)
+        du = -physics.newton_update()                        # an ascent direction of the energy
+
+        solver.Perform_LineSearch(physics.Get_Fvec(), _vector(du), 0)
+
+        assert solver.last_line_search_outcome.search == "Backtracking"
+        assert "Not a descent direction" in capsys.readouterr().out
+
+    def test_a_pending_dirichlet_increment_is_applied_before_the_search(self, capsys):
+        # Pi = (C1 - E)^4 / 4 + C1^2 / 2 + (C2 - C1)^2 / 2 - C2, with E prescribed: target 1, current 0. The search
+        # must end with E on its target, at the minimum of Pi(., E = 1) along the free part of the Newton update, and
+        # its step length must not depend on the scale (units) of the free rows against the Dirichlet rows.
+        def gradient(x):
+            c1, c2, e = x
+            return [(c1 - e)**3 + c1 - (c2 - c1), (c2 - c1) - 1.0, -(c1 - e)**3]
+
+        def hessian(x):
+            c1, c2, e = x
+            a = 3.0 * (c1 - e)**2
+            return [[a + 2.0, -1.0, -a], [-1.0, 1.0, 0.0], [-a, 0.0, a]]
+
+        alphas = []
+        for scale in (1.0, 1.0e3):
+            physics = _LineEnergyPhysics(_TwoFieldMesh(C=[0.0, 0.0], E=[0.0]), gradient, hessian, dirichlet=[2],
+                                         target=[1.0], scale=scale)
+            solver = _exact_solver(physics, Tolerance=1.0e-8, Limits=[1.0e-9, 1.0])
+            du = physics.newton_update()
+
+            alphas.append(solver.Perform_LineSearch(physics.Get_Fvec(), _vector(du), 0))
+
+            x = physics.state()
+            assert x[2] == 1.0
+            assert np.allclose(x[:2], alphas[-1] * du[:2], rtol=1e-12, atol=1e-15)
+            psi, psi0 = np.dot(gradient(x)[:2], du[:2]), np.dot(gradient([0.0, 0.0, 1.0])[:2], du[:2])
+            assert psi0 < 0.0 and abs(psi) <= 1.0e-8 * abs(psi0) * (1.0 + 1e-6)
+        assert alphas[0] == alphas[1]
+        assert "Dirichlet increment applied before the line search" in capsys.readouterr().out
+
+    def test_is_rejected_where_it_is_not_offered(self):
+        physics = _DummyPhysics()
+        physics.mesh = _TwoFieldMesh(C=[1.0], E=[0.0])
+
+        class _Limited(_Params):
+            Max_Field_Update = {"E": 0.1}
+            Step_Line_Searches = {0: "Exact"}
+
+        with pytest.raises(ValueError, match="update limits"):
+            StepSolver(_Limited(), physics)
+
+        class _TrustRegion(_Params):
+            Step_Solvers = {0: "NewtonTrustRegion"}
+            Step_Line_Searches = {0: "Exact"}
+
+        with pytest.raises(ValueError, match="globalization of this method"):
+            StepSolver(_TrustRegion(), _DummyPhysics())
+def _prescribed_increment_solve(linear_elastic_params, method, search):
+    """One increment of the linear elastic block whose right edge is pulled by a prescribed rate: the first Newton
+    iteration starts with a pending Dirichlet increment. Returns the solver and the displacement after the solve."""
+    params = linear_elastic_params
+    params.Models["BC_Right"] = {"Type": "Boundary:PrescribedRate", "boundary": "right", "field": "u_x", "value": 0.0,
+                                 "rate": 1.0e-3}
+    params.line_search = True
+    params.Step_Solvers = {0: method}
+    params.Step_Line_Searches = {0: search}
+    params.max_it = 30
+    mesh = Mesh(params)
+    physics = Physics(mesh, params)
+    physics.Initialize_Fields()
+    solver = StepSolver(params, physics)
+    solver.Solve_Step()
+    return solver, mesh.fields["u"].x.array.copy()
+
+
+class TestExactSearchWithPrescribedIncrements:
+    """The exact search applies a pending Dirichlet increment before the search (first iteration of an increment with
+    a changing prescribed value)."""
+
+    @pytest.mark.parametrize("method", ["Newton", "LBFGS"])
+    def test_converges_to_the_solution_of_the_default_search(self, linear_elastic_params, method, capsys):
+        import copy
+
+        reference_params = copy.deepcopy(linear_elastic_params)
+        solver, u = _prescribed_increment_solve(linear_elastic_params, method, "Exact")
+        output = capsys.readouterr().out
+        _reference, u_reference = _prescribed_increment_solve(reference_params, "Newton", "Backtracking")
+
+        if comm.rank == 0:
+            assert "Dirichlet increment applied before the line search" in output
+        assert solver.last_line_search_outcome.search == "Exact"
+        np.testing.assert_allclose(u, u_reference, rtol=1e-8, atol=1e-12 * np.max(np.abs(u_reference)))
+        assert np.max(np.abs(u_reference)) > 0.0
+
+    def test_newton_takes_the_full_step_of_a_linear_problem(self, linear_elastic_params, capsys):
+        solver, _u = _prescribed_increment_solve(linear_elastic_params, "Newton", "Exact")
+        output = capsys.readouterr().out
+        assert solver.last_line_search_outcome.alpha == 1.0
+        if comm.rank == 0:
+            assert output.count("Trial alpha") == output.count("Starting Line Search (exact)")    # one trial each
+            assert "Converged in 1 iterations" in output
+
+    def test_lbfgs_forms_its_pair_from_the_applied_step(self, linear_elastic_params, monkeypatch):
+        pairs = []
+        original = StepSolver._update_lbfgs_history
+
+        def record(self, history, K, direction, alpha, F_old, F_new):
+            updated = original(self, history, K, direction, alpha, F_old, F_new)
+            if history:
+                s_vec, y_vec, _rho = history[-1]
+                pairs.append(s_vec.dot(y_vec))
+            return updated
+
+        monkeypatch.setattr(StepSolver, "_update_lbfgs_history", record)
+        _prescribed_increment_solve(linear_elastic_params, "LBFGS", "Exact")
+
+        assert pairs and all(curvature > 0.0 for curvature in pairs)
 
 
 class _NewtonCycle(BaseModel):

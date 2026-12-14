@@ -23,6 +23,7 @@ Options: ``--quick`` (short, coarse smoke run), ``--no-plots``,
 this script).
 """
 from pathlib import Path
+from time import time
 
 from femcubes import LinearSolver, Mesh, ParamsTemplate, Physics, TimeSolver
 from femcubes.core.mesh.refinement import FieldThresholdIndicatorConfig, RefinementConfig
@@ -54,8 +55,10 @@ def build_params(case: str = "full_plate", quick: bool = False, plots: bool = Tr
             Lx: float = 1.0             # Plate width (m)
             Ly: float = 1.0             # Plate height (m)
             R: float = 0.1              # Hole semi-axis along x before the rotation (m)
-            ellipticity: float = 1.1    # Semi-axis ratio x / y of the elliptical hole (-)
-            rotation_angle: float = 45.0  # Rotation of the hole about the plate centre (deg)
+            ellipticity: float = 1.2    # Semi-axis ratio x / y of the elliptical hole (-)
+            rotation_angle: float = 22.5  # Rotation of the hole about the plate centre (deg)
+            dxmin: float = 0.01         # Element size within R_Refine of the hole, graded to dx at 2 R_Refine (m)
+            R_Refine: float = 0.05      # Distance from the hole of the fine mesh (m)
         elif case == "single_edge_notched":
             MeshType: str = "SingleEdgeNotched"
             dx: float = 0.05            # Element size (m)
@@ -70,7 +73,6 @@ def build_params(case: str = "full_plate", quick: bool = False, plots: bool = Tr
             Ly: float = 0.5
             LNotch: float = 0.25
             NotchHeight: float = 0.001
-        Quadrature_Degree: int = 3      # Quadrature degree of the point-wise fields (stresses, internal variables)
 
         ## Mesh refinement: refine where the cohesive strain etaNorm (written by the solid model) appears
         MeshRefinement = RefinementConfig(
@@ -99,17 +101,18 @@ def build_params(case: str = "full_plate", quick: bool = False, plots: bool = Tr
             "ell": ell,                 # Phase-field length scale (m), used by Solid:PhaseField
             "f_t": 150e6,               # Tensile strength (Pa)
             "f_s": 150e6,               # Shear strength (Pa)
-            "Gc": 1e4,                  # Fracture energy (J/m^2)
+            "Gc": 2e4,                  # Fracture energy (J/m^2)
             "pf_damping": 0.0,          # Viscous damping of the phase field (J s/m^3)
             "PF_formulation": "HO-AT2",  # Phase-field crack density: "AT1", "AT2", or their higher-order "HO-" forms
             "FailureType": "r1",        # Cohesive failure potential (strength surface) of the solid model
-            "DP_phi": 0,                # Friction angle of the Drucker-Prager-like compression hardening (deg), *_DP* failure types only
-            "DP_q": 300.0e6,            # Maximum confined shear strength of the hardening law (Pa), *_DP* failure types only
             "Inertia": True,            # Include the inertia term
             "kappa": 1.0e-6,            # Residual stiffness of fully damaged material (-)
         }
         if case == "dynamic":
-            Materials["Iron"].update(LE_Damping=0.0, Gc=1e3, FailureType="r2")
+            Materials["Iron"].update(LE_Damping=0.0, Gc=1e3, FailureType="r2_coaxial")
+        if case == "single_edge_notched":
+            # Opening-only strength surface; it needs f_t <= sqrt(2/3) f_s
+            Materials["Iron"].update(f_s=1.25 * 150e6, Gc=2e4, FailureType="r2_opening")
         # Elastic constants derived from Youngs and Poisson, as read by the solid model
         iron = Materials["Iron"]
         iron["Shear"] = iron["Youngs"] / (2.0 * (1.0 + iron["Poisson"]))
@@ -188,12 +191,16 @@ def build_params(case: str = "full_plate", quick: bool = False, plots: bool = Tr
 
         ## Solver: nonlinear and linear solvers of each time step
         Linear_Solver: LinearSolver = LinearSolver.LU  # Direct solver (MUMPS)
-        n_passes: int = 3               # Maximum passes over the staggered steps; stops early once all have converged
+        n_passes: int = 5               # Maximum passes over the staggered steps; stops early once all have converged
         max_it: int = 50                # Maximum Newton iterations per step and pass
         line_search: bool = True
-        line_search_lims: list = [1e-2, 1.0]  # Smallest and largest line-search step factor
+        line_search_lims: list = [1e-1, 1.0]  # Smallest and largest line-search step factor
         rel_tol: float = 1e-3           # Converged when the RMS residual is below rel_tol times that after the first update ...
-        abs_tol: float = 1.0e2 if case == "dynamic" else 1.0  # ... or below abs_tol
+        abs_tol: float = 1.0e-2         # ... or below abs_tol
+        # Displacements: exact line search on the incremental energy instead of halving the step until the
+        # residual norm decreases, which often fails while the cracks run (fewer rejected steps)
+        Step_Line_Searches = {0: {"Type": "Exact",
+                                  "Limits": [1e-3, 1.0]}}  # Bisection down to a bracket of 1e-3
 
         ## Time: time span (s), Newmark parameters and adaptive time step
         start_time: float = 0.0
@@ -203,13 +210,13 @@ def build_params(case: str = "full_plate", quick: bool = False, plots: bool = Tr
             Newmark_Gamma: float = 0.5 + alpha
             end_time: float = 1.0e-3
             dt: float = 1e-5
-            crack_increment = ell * 0.1  # Largest crack growth per step (m)
+            crack_increment = ell * 2   # Largest crack growth per step (m)
         else:
             Newmark_Beta: float = 0.5625  # The damped scheme above with alpha = 0.5
             Newmark_Gamma: float = 1.0
-            end_time: float = 200.0 * 670.0
+            end_time: float = 1500.0
             dt: float = 10.0
-            crack_increment = ell
+            crack_increment = ell * 4
         # "Measure": a step whose Crack_Length_Change (from Solid:PhaseField) exceeds Target_Change is repeated
         # with half the time step (down to dt_min). Otherwise dt grows by 1.2 per step up to dt_list[i], the
         # largest step from time_list[i] on (dt_max is used only without time_list).
@@ -245,6 +252,7 @@ def build_params(case: str = "full_plate", quick: bool = False, plots: bool = Tr
 def run(case: str = "full_plate", quick: bool = False, plots: bool = True, output_dir: Path | None = None):
     """Run one case and save its figures to ``output_dir``."""
     isolate_jit_cache()
+    start_time = time()
     output_dir = output_dir if output_dir is not None else default_output_dir(__file__, case)
     params = build_params(case, quick=quick, plots=plots, output_dir=output_dir)
 
@@ -259,6 +267,7 @@ def run(case: str = "full_plate", quick: bool = False, plots: bool = True, outpu
         mesh.SavePlotsToFolder(str(output_dir))
         mprint(f"Figures saved to {output_dir}")
         mesh.Close_Plots()
+    mprint(f"Run of case {case!r} finished in {time() - start_time:.1f} s")
     return mesh, physics
 
 

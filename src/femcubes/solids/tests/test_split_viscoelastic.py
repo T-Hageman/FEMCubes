@@ -11,6 +11,7 @@ from femcubes.core.mesh.mesh import Mesh
 from femcubes.core.physics.physics import Physics
 from femcubes.core.solvers.solver_enums import LinearSolver
 from femcubes.core.solvers.time_solver import TimeSolver
+from femcubes.core.utils.maths_utils import crack_density_constant
 from femcubes.solids.split_viscoelastic import SplitViscoElastic
 from femcubes.solids.tests.test_split_viscoelastic_kernels import SPLITS, COUPLINGS
 import femcubes.boundary
@@ -164,7 +165,7 @@ def test_strength_driver_uses_current_elastic_stress(pf_form):
     model.assemble_KF(0)
     positive = mesh.Get_Field("sigma_plus").x.array.reshape(-1, 6)
     strength = np.sum(positive**2, axis=1)/4.0
-    expected = strength-1 if pf_form in ("AT2", "HO-AT2") else 0.75*strength
+    expected = strength-1 if pf_form in ("AT2", "HO-AT2") else 2.0/crack_density_constant(pf_form)*strength
     np.testing.assert_allclose(mesh.Get_Field("ElasticEnergy").x.array, expected)
     assert np.linalg.norm(mesh.Get_Field("Plastic_Strain").x.array) > 0
 

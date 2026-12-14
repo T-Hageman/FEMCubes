@@ -100,6 +100,29 @@ def test_parent_evaluation_failure_is_collective_and_preserves_source(refinement
     assert wrapper.remesh_epoch == 0
 
 
+@pytest.mark.parametrize("dim", [2, 3])
+def test_bubble_enriched_fields_transfer_exactly_and_continuously_across_ranks(dim):
+    from femcubes.core.mesh.tests.test_mesh_bubble_fields import _jump, _l2, _mesh, _quadratic, _refine_middle
+    import ufl
+
+    wrapper = _mesh(dim, n=4 if dim == 2 else 2)
+    quadratic = wrapper.Add_Field("quadratic", "Quadratic", "CG_Bubble", 2)
+    enriched = wrapper.Add_Vector_Field("enriched", "With bubbles", "CG_Bubble", 2, dim)
+    quadratic.interpolate(_quadratic(dim))
+    enriched.x.array[:] = np.random.default_rng(3+MPI.COMM_WORLD.rank).uniform(-1.0, 1.0, enriched.x.array.size)
+    for field in (quadratic, enriched):
+        field.x.scatter_forward()
+    artifacts = _refine_middle(wrapper)
+    transferred = transfer_standard_fields(snapshot_registered_fields(wrapper), artifacts)
+    target = artifacts.refined_mesh
+    assert _l2(transferred.fields["quadratic"] - _quadratic(dim)(ufl.SpatialCoordinate(target)), target) < 1e-12
+    field = transferred.fields["enriched"]
+    before = field.x.array.copy()
+    field.x.scatter_forward()
+    np.testing.assert_array_equal(field.x.array, before)  # ghosts agree with their owners
+    assert _jump(field) < 1e-12 * _l2(field, target)
+
+
 def test_size_aware_refinement_reaches_the_same_target_on_every_rank():
     mesh = dmesh.create_unit_square(MPI.COMM_WORLD, 4, 4, ghost_mode=dmesh.GhostMode.shared_facet)
     target = 0.25

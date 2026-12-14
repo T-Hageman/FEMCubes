@@ -4,6 +4,7 @@ import ufl
 from dolfinx import fem
 from mpi4py import MPI
 
+from femcubes.core.utils.maths_utils import crack_density_constant
 from femcubes.core.params_template import ParamsTemplate
 from femcubes.core.mesh.mesh import Mesh
 from femcubes.core.physics.physics import Physics
@@ -433,7 +434,7 @@ def test_ice_strength_driver_uses_updated_elastic_state(formulation, coupling):
     positive = mesh.Get_Field("sigma_plus").x.array.reshape(-1, 6)
     strength = np.sum(positive**2, axis=1)/model.f_t**2
     gc = sample(model.Gc)
-    expected = gc/(4*model.ell)*(strength-1) if formulation in ("AT2", "HO-AT2") else 3*gc/(16*model.ell)*strength
+    expected = gc/(4*model.ell)*(strength-1) if formulation in ("AT2", "HO-AT2") else gc/(2*crack_density_constant(formulation)*model.ell)*strength
     np.testing.assert_allclose(mesh.Get_Field("ElasticEnergy").x.array, expected, rtol=1e-12)
     stiffness, residual = physics.Get_Kmat_Fvec(1)
     assert np.isfinite(stiffness.norm()) and np.isfinite(residual.norm())

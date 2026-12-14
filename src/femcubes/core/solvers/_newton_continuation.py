@@ -31,6 +31,7 @@ def _solve_newton_continuation(solver, step, residual_scale):
     stage_reference = None
     stage_residuals = []
     final_residual = np.inf
+    initial_norm = None
     shifted = None
 
     def augment(vector):
@@ -69,8 +70,9 @@ def _solve_newton_continuation(solver, step, residual_scale):
             if shifted is not None:
                 shifted.destroy()
                 shifted = None
-            physical = solver._check_innerstep_convergence(F, step, iteration, residual_scale, started)
+            physical = solver._check_innerstep_convergence(F, step, iteration, residual_scale, started, initial_norm)
             final_residual = physical.norm
+            initial_norm = physical.norm if initial_norm is None else initial_norm
             if physical.converged:
                 mprint(f"\t\tConverged in {iteration+1} iterations!")
                 return
@@ -133,8 +135,9 @@ class _NewtonContinuation(_NewtonTrustRegion):
         """Solve with auxiliary damping when ordinary trust-region updates stall.
 
         Acceptance uses the original physical residual. All auxiliary solves
-        share the max_it budget. With line_search=False, use full-step Newton.
+        share the max_it budget. With line_search=False, or the step's line
+        search "None", use full-step Newton.
         """
-        if not self.LineSearch:
+        if self._line_search_type(step) == "None":
             return self.solve_innerstep_newton(step, residual_scale)
         return _solve_newton_continuation(self, step, residual_scale)

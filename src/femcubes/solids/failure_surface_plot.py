@@ -5,6 +5,8 @@ from pathlib import Path
 import numpy as np
 
 from femcubes.core.utils.mpi_utils import rank
+from femcubes.solids._cohesive_viscoelastic_base import resolve_failure_type
+from femcubes.solids._principal_cve import crack_frame_indicator
 from femcubes.solids.cpp_kernels.cohesive_viscoelastic._cohesive_viscoelastic_kernels_cpp import (
     compute_strength_surface_point,
 )
@@ -24,11 +26,15 @@ def plot_FailureSurface(material_params, srange, save_path=None, export_hdf5=Fal
     solids), evaluated by the shared fracture relations of the C++
     kernel: the polar ratio of the stress over the admissible cohesive
     directions, including the unilateral treatment of compression. For the
-    strain-dependent ``r2_2L_DP`` potential this is a finite-probe onset
+    strain-dependent ``r2_voldev_DP`` potential this is a finite-probe onset
     diagnostic; its pure deviatoric direction gives the exact initial
-    Drucker-Prager envelope. For ``r2_2L_PSD`` it is the exact opening onset
-    of the update; that criterion has no intrinsic 2-D form, so its intrinsic
-    2-D panel stays empty. Only rank 0 plots.
+    Drucker-Prager envelope. For ``r2_opening`` it is the exact opening onset
+    of the update, and for ``r2_crack_frame`` the exact opening onset of
+    material without a crack; these criteria have no intrinsic 2-D form, so
+    their intrinsic 2-D panel stays empty. The invariant panel shows the axisymmetric stress
+    states :math:`\\sigma_1 = -p + 2q/3`, :math:`\\sigma_2 = \\sigma_3 = -p - q/3`,
+    with the pressure :math:`p` (positive in compression) and the von Mises
+    stress :math:`q = \\sigma_1 - \\sigma_3`. Only rank 0 plots.
 
     The plane-stress, plane-strain, invariant and 3-D panels use the 3-D
     elastic constants, the intrinsic 2-D panel the intrinsic 2-D ones. With
@@ -78,7 +84,7 @@ def plot_FailureSurface(material_params, srange, save_path=None, export_hdf5=Fal
     if not save_path.name:
         raise ValueError("save_path must point to an output file.")
 
-    failure_type = material_params.get("FailureType", "r1")
+    failure_type = resolve_failure_type(material_params.get("FailureType", "r1"))
     shear = float(material_params["Shear"])
     if true_2d:
         lame_2d = float(material_params["Lame"])
@@ -109,6 +115,8 @@ def plot_FailureSurface(material_params, srange, save_path=None, export_hdf5=Fal
     stress_scale = 1.0e6
 
     def _evaluate_surface(stress, intrinsic_2d=False):
+        if failure_type == "r2_crack_frame":
+            return float(crack_frame_indicator(stress, f_t)[0])
         stress_vec = np.zeros((6, 1), dtype=float)
         stress_vec[0:3, 0] = np.asarray(stress, dtype=float)
 
@@ -136,8 +144,8 @@ def plot_FailureSurface(material_params, srange, save_path=None, export_hdf5=Fal
             plane_stress[i, j] = _evaluate_surface((s1, s2, 0.0))
             s3 = poisson * (s1 + s2)
             plane_strain[i, j] = _evaluate_surface((s1, s2, s3))
-            # r2_2L_PSD is available for three stress components only
-            intrinsic[i, j] = (np.nan if failure_type == "r2_2L_PSD"
+            # the principal-space criteria are available for three stress components only
+            intrinsic[i, j] = (np.nan if failure_type in ("r2_opening", "r2_crack_frame")
                                else _evaluate_surface((s1, s2, 0.0), intrinsic_2d=True))
 
     # Build an independent p-q grid (not mapped from sigma-space samples).
@@ -195,7 +203,7 @@ def plot_FailureSurface(material_params, srange, save_path=None, export_hdf5=Fal
         ax_2d.set_xlabel(r"$\sigma_1$ [MPa]")
         ax_2d.set_ylabel(r"$\sigma_2$ [MPa]")
     else:
-        # r2_2L_PSD has no intrinsic 2-D form (it needs the three principal directions)
+        # the principal-space criteria have no intrinsic 2-D form (they need the three principal directions)
         ax_2d.text(0.5, 0.5, f"Not available:\n{failure_type} has no\nintrinsic 2-D form", ha="center",
                    va="center", transform=ax_2d.transAxes)
         ax_2d.set_xticks([])
@@ -210,8 +218,8 @@ def plot_FailureSurface(material_params, srange, save_path=None, export_hdf5=Fal
         linewidths=1.5,
     )
     ax_pq.set_title(r"Invariant space, $p$-$q$")
-    ax_pq.set_xlabel(r"$p$ [MPa]")
-    ax_pq.set_ylabel(r"$q \; (|\sigma_{dev}|)$ [MPa]")
+    ax_pq.set_xlabel(r"$p = -\mathrm{tr}\,\sigma/3$ [MPa]")
+    ax_pq.set_ylabel(r"$q = \sigma_1 - \sigma_3$ [MPa]")
 
     s_min = float(sigma_axis[0])
     s_max = float(sigma_axis[-1])
@@ -250,7 +258,7 @@ def plot_FailureSurface(material_params, srange, save_path=None, export_hdf5=Fal
     ax_3d.grid(True)
 
     title = f"{failure_type} failure surface"
-    if failure_type in {"r1_DP", "r2_DP", "r2_2L_DP"}:
+    if failure_type in {"r1_DP", "r2_coaxial_DP", "r2_voldev_DP"}:
         title += f" (phi={dp_phi:.1f} deg, q_max={dp_q / stress_scale:.1f} MPa)"
     fig.suptitle(title)
 

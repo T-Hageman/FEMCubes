@@ -7,9 +7,9 @@ Glen's law and fractures through the strength-based cohesive phase-field model
 (``Solid:Cohesive_ViscoElastic``, intrinsic 2-D). At the default (medium) rate
 both creep and fracture matter: creep relaxes the stress concentration at the
 hole before cracks start from its sides and run to the plate edges. The
-default length scale, ell = 0.1 m, is the largest of the paper's length-scale
-study, so the run is short. Adaptive mesh refinement follows the cohesive
-strain to an element size of ell / 4.
+default length scale, ell = 0.05 m, is the second largest of the paper's
+length-scale study, which keeps the run short. Adaptive mesh refinement
+follows the cohesive strain to an element size of ell / 4.
 
 Run with::
 
@@ -23,14 +23,12 @@ Options: ``--rate`` (``low``, ``medium`` or ``high``: 1.0, 1.5 or 2.5e-9 1/s),
 ``results/viscoelastic_fracture`` next to this script).
 """
 from pathlib import Path
-
-import numpy as np
+from time import time
 
 from femcubes import LinearSolver, Mesh, ParamsTemplate, Physics, TimeSolver
 from femcubes.core.mesh.refinement import FieldThresholdIndicatorConfig, RefinementConfig
 from femcubes.core.utils.example_utils import default_output_dir, parse_example_arguments
-from femcubes.core.utils.mpi_utils import isolate_jit_cache, mprint, rank
-from femcubes.solids.failure_surface_plot import plot_FailureSurface
+from femcubes.core.utils.mpi_utils import isolate_jit_cache, mprint
 
 # Importing the model packages registers their models with Physics.
 import femcubes.boundary  # noqa: F401
@@ -39,10 +37,10 @@ import femcubes.solids  # noqa: F401
 # Nominal strain rates (1/s) of the paper, selected with --rate
 RATES = {"low": 1.0e-9, "medium": 1.5e-9, "high": 2.5e-9}
 # Extra command-line options with their defaults
-OPTIONS = {"rate": "medium", "gc": 5.0, "ell": 0.1}
+OPTIONS = {"rate": "medium", "gc": 5.0, "ell": 0.05}
 
 
-def build_params(rate: str = "medium", gc: float = 5.0, ell: float = 0.1, quick: bool = False, plots: bool = True,
+def build_params(rate: str = "medium", gc: float = 5.0, ell: float = 0.05, quick: bool = False, plots: bool = True,
                  output_dir: Path | None = None):
     """Return the parameters of the run; ``quick`` gives a coarse, short run."""
     if rate not in RATES:
@@ -68,7 +66,6 @@ def build_params(rate: str = "medium", gc: float = 5.0, ell: float = 0.1, quick:
         # start in elements that already resolve the phase field.
         dxmin: float = min(0.01, ell / 4)
         R_Refine: float = 0.025         # Width of the pre-refined ring around the hole (m)
-        Quadrature_Degree: int = 3      # Quadrature degree of the point-wise fields (stresses, internal variables)
 
         ## Mesh refinement: refine where the cohesive strain etaNorm (written by the solid model) appears
         MeshRefinement = RefinementConfig(
@@ -77,7 +74,7 @@ def build_params(rate: str = "medium", gc: float = 5.0, ell: float = 0.1, quick:
             indicator=FieldThresholdIndicatorConfig(field="etaNorm", threshold=1e-12, reduction="cell_max",
                                                     comparison="greater_equal"),
             target_h=ell / 4,           # Refine the marked cells down to this element size (m)
-            buffer_layers=6,            # Also refine within buffer_layers * target_h of the marked cells
+            buffer_layers=3,            # Also refine within buffer_layers * target_h of the marked cells
             check_interval=1,           # Check for refinement every n-th time step
             max_levels_per_step=1,      # One refinement pass per time step, which then re-solves the step
             max_events=int(1e99),       # Limit on the total number of refinements (none here)
@@ -102,7 +99,7 @@ def build_params(rate: str = "medium", gc: float = 5.0, ell: float = 0.1, quick:
             "f_s": 0.6e6,               # Shear (compressive) strength (Pa)
             "Gc": gc,                   # Fracture energy (J/m^2)
             "PF_formulation": "AT2",    # Phase-field crack density: "AT1", "AT2", or their higher-order "HO-" forms
-            "FailureType": "r2_2L",     # Cohesive failure potential (strength surface) of the solid model
+            "FailureType": "r2_voldev",     # Cohesive failure potential (strength surface) of the solid model
             "Inertia": True,            # Include the inertia term
             "kappa": 1.0e-3,            # Residual stiffness of fully damaged material (-)
         }
@@ -172,11 +169,15 @@ def build_params(rate: str = "medium", gc: float = 5.0, ell: float = 0.1, quick:
         Linear_Solver: LinearSolver = LinearSolver.LU  # Direct solver (MUMPS)
         n_passes_force: bool = False    # True: always run all n_passes staggered passes
         max_it: int = 20                # Maximum Newton iterations per step and pass
-        n_passes: int = 10              # Maximum passes over the staggered steps; stops early once all have converged
+        n_passes: int = 5               # Maximum passes over the staggered steps; stops early once all have converged
         line_search: bool = True
         line_search_lims: list = [1e-1, 1.0]  # Smallest and largest line-search step factor
         rel_tol: float = 1e-6           # Converged when the RMS residual is below rel_tol times that after the first update ...
         abs_tol: float = 1e-3           # ... or below abs_tol
+        # Displacements: exact line search on the incremental energy instead of halving the step until the
+        # residual norm decreases, which often fails while the cracks run (fewer rejected steps)
+        Step_Line_Searches = {0: {"Type": "Exact",
+                                  "Limits": [1e-3, 1.0]}}  # Bisection down to a bracket of 1e-3
 
         ## Time: top displacement of 0.1 mm (0.35 mm for Gc >= 10), in steps of at most 3e-7 strain
         start_time: float = 0.0
@@ -213,7 +214,7 @@ def build_params(rate: str = "medium", gc: float = 5.0, ell: float = 0.1, quick:
     return params
 
 
-def run(rate: str = "medium", gc: float = 5.0, ell: float = 0.1, quick: bool = False, plots: bool = True,
+def run(rate: str = "medium", gc: float = 5.0, ell: float = 0.05, quick: bool = False, plots: bool = True,
         output_dir: Path | None = None):
     """Run the plate and save its figures to ``output_dir``."""
     isolate_jit_cache()
@@ -221,11 +222,7 @@ def run(rate: str = "medium", gc: float = 5.0, ell: float = 0.1, quick: bool = F
     params = build_params(rate, gc=gc, ell=ell, quick=quick, plots=plots, output_dir=output_dir)
     mprint(f"Strain rate {RATES[rate]:.1e} 1/s, Gc = {gc} J/m^2, ell = {ell} m, end time {params.end_time:.3e} s")
 
-    if plots and rank == 0:
-        ice = params.Materials["Ice"]
-        plot_FailureSurface(ice, np.linspace(-1.5 * ice["f_s"], 1.5 * ice["f_t"], 200),
-                            save_path=output_dir / "failure_surface.png", true_2d=True)
-
+    start_time = time()
     mesh = Mesh(params)
     if plots:
         mesh.plot_mesh()
@@ -237,6 +234,7 @@ def run(rate: str = "medium", gc: float = 5.0, ell: float = 0.1, quick: bool = F
         mesh.SavePlotsToFolder(str(output_dir))
         mprint(f"Figures saved to {output_dir}")
         mesh.Close_Plots()
+    mprint(f"Run finished in {time() - start_time:.1f} s")
     return mesh, physics
 
 

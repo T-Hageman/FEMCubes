@@ -1,8 +1,9 @@
-"""PRIVATE: principal-space integration-point update of the opening-only r2 criterion.
+"""PRIVATE: principal-space integration-point update of the opening-only r2 criterion, and of the
+criterion in the frame of a crack built on it.
 
-Used by ``Solid:Cohesive_ViscoElastic`` with ``FailureType`` "r2_2L_PSD"; the C++ kernel of
-``Solid:Cohesive_ViscoElastic_Kernel`` has its own implementation of this criterion. The
-failure potential is that of "r2_2L",
+Used by ``Solid:Cohesive_ViscoElastic`` with ``FailureType`` "r2_opening" and "r2_crack_frame"; the
+C++ kernel of ``Solid:Cohesive_ViscoElastic_Kernel`` has its own implementation of "r2_opening". The
+failure potential of "r2_opening" is that of "r2_voldev",
 
     F(eta) = d sqrt(A tr(eta)^2 + B |dev eta|^2),   A = (f_t_vol / 3)^2,   B = 2 f_s^2 / 3,
 
@@ -28,67 +29,68 @@ Newton's method on v - dt g(|s|) s(e - v) = 0 with the opening solution as inner
 
 Three stress components (plane strain and 3-D). Plane stress solves sigma_zz = 0 for the
 out-of-plane strain per point around this update and condenses the tangent.
-"""
 
-import dataclasses
-import itertools
-import math
+"r2_crack_frame" (no creep) distinguishes points with a crack from points without one. A point has a crack
+once it has opened; until then it responds as above with the potential d f_t |eta| (A = f_t^2 / 3,
+B = f_t^2). A point with a crack has a cohesive strain in the frame of the crack normal n: an opening
+along n, a slip on the crack plane and, while the crack is open, a strain in the crack plane, see
+:func:`crack_frame_state`. The normal is that of the phase-field crack (:func:`orientation_normals`),
+and where the phase field defines none the stored direction of the largest opening reached. This makes
+the problem anisotropic: eta is not coaxial with e. A residual stiffness of the total strain is added
+at every point, as fully damaged material with an open crack has no other stiffness.
+
+The point functions and the update are compiled (``cpp_kernels/cohesive_viscoelastic/principal_cve.cpp``,
+class ``PrincipalCohesiveViscoElasticKernels`` and the point functions of the kernel module); this module
+holds their Python interface: the validated constants, the strength scales and the tolerances.
+"""
 
 import numpy as np
 
-from femcubes.solids._reduced_cve import ReducedCVEMaterial, ReducedCVEUpdate, _condense_zz
+from femcubes.solids._reduced_cve import ReducedCVEUpdate, creep_only_table
+from femcubes.solids.cpp_kernels.cohesive_viscoelastic import _cohesive_viscoelastic_kernels_cpp as _kernels
 
-# sets of opening principal directions, in order of size
-SUPPORTS = tuple(np.array(mask, dtype=bool)
-                 for mask in sorted(itertools.product((False, True), repeat=3), key=sum) if any(mask))
-SQRT2 = math.sqrt(2.0)
-# Mandel components (xx, yy, zz, sqrt2 yz, sqrt2 xz, sqrt2 xy): tensor index pairs of the shear entries
-SHEAR_PAIRS = ((1, 2), (0, 2), (0, 1))
+#: components of the cohesive history per point for "r2_crack_frame": the driving force, the largest
+#: principal opening reached, and the Mandel vector of n n^T of the direction n of that opening
+CRACK_HISTORY_SLOTS = 8
+
+#: Relative tolerance of the bound of :func:`within_opening_bound` (as in the C++ kernel).
+_OPENING_BOUND_TOLERANCE = 1.0e-12
 
 
 def principal_values(mandel):
     """Principal values (n, 3), largest first, of the symmetric tensors ``mandel`` (n, 6), in
     closed form (trigonometric solution; accurate to about 1e-8 of the deviator norm)."""
-    t = np.asarray(mandel, dtype=float).reshape(-1, 6)
-    mean = t[:, :3].sum(axis=1) / 3.0
-    dx, dy, dz = t[:, 0] - mean, t[:, 1] - mean, t[:, 2] - mean
-    yz, xz, xy = t[:, 3] / SQRT2, t[:, 4] / SQRT2, t[:, 5] / SQRT2
-    j2 = 0.5 * (dx * dx + dy * dy + dz * dz) + yz * yz + xz * xz + xy * xy
-    j3 = dx * (dy * dz - yz * yz) - xy * (xy * dz - yz * xz) + xz * (xy * yz - dy * xz)
-    radius = np.sqrt(j2 / 3.0)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        cos3 = np.where(radius > 0.0, j3 / (2.0 * radius ** 3), 1.0)
-    angle = np.arccos(np.clip(cos3, -1.0, 1.0)) / 3.0
-    shift = np.array([0.0, -2.0 * math.pi / 3.0, 2.0 * math.pi / 3.0])
-    return mean[:, None] + 2.0 * radius[:, None] * np.cos(angle[:, None] + shift)
+    return _kernels.principal_values(mandel)
 
 
 def strength_ratio(stress, damage, A, B, opening_only):
     """Stress relative to the strength surface of F = d sqrt(A tr(eta)^2 + B |dev eta|^2):
     below 1 inside the surface, 1 on it.
 
-    For "r2_2L" (tr(eta) >= 0) this is the gauge sqrt(<tr s>_+^2 / (9 A) + |dev s|^2 / B) / d.
+    For "r2_voldev" (tr(eta) >= 0) this is the gauge sqrt(<tr s>_+^2 / (9 A) + |dev s|^2 / B) / d.
     With ``opening_only`` (eta positive semidefinite) the same expression is evaluated for the
     tensile part of the stress (negative principal stresses set to zero), an upper bound of the
-    gauge that is exact when no principal stress is compressive.
+    gauge that is exact when no principal stress is compressive. ``damage``, ``A`` and ``B`` are
+    numbers or arrays of per-point values.
     """
-    values = principal_values(stress)
-    if opening_only:
-        values = np.maximum(values, 0.0)
-    trace = values.sum(axis=1)
-    dev2 = np.maximum((values * values).sum(axis=1) - trace * trace / 3.0, 0.0)
-    trace = np.maximum(trace, 0.0)
-    return np.sqrt(trace * trace / (9.0 * A) + dev2 / B) / np.asarray(damage, dtype=float).reshape(-1)
+    return _kernels.principal_strength_ratio(stress, damage, A, B, bool(opening_only))
 
 
 def opening_strength_scales(f_t, f_s):
-    """(A, B) of F = d sqrt(A tr(eta)^2 + B |dev eta|^2): the "r2_2L" scales (uniaxial tensile
+    """(A, B) of F = d sqrt(A tr(eta)^2 + B |dev eta|^2): the "r2_voldev" scales (uniaxial tensile
     strength f_t, deviatoric scale 2 f_s / sqrt(3)). ``f_t`` is a number or an array of per-point
     values."""
     if not np.all((0.0 < np.asarray(f_t)) & (np.asarray(f_t) < f_s)):
-        raise ValueError("r2_2L_PSD needs 0 < f_t < f_s.")
+        raise ValueError("r2_opening needs 0 < f_t < f_s.")
     f_t_vol = f_t / np.sqrt(1.0 - (f_t / f_s) ** 2)
     return (f_t_vol / 3.0) ** 2, 2.0 * f_s * f_s / 3.0
+
+
+def within_opening_bound(f_t, f_s):
+    """Whether f_t <= sqrt(2/3) f_s, per value of ``f_t``: the bound of "r2_opening" up to which
+    uniaxial tension opens the lateral directions as well, so that f_t is its uniaxial tensile
+    strength. Beyond it only the loaded direction opens, at a larger stress."""
+    return (np.asarray(f_t, dtype=float) / f_s) ** 2 <= (2.0 / 3.0) * (1.0 + _OPENING_BOUND_TOLERANCE)
 
 
 def principal_state(e, d, lame, shear, A, B):
@@ -98,395 +100,212 @@ def principal_state(e, d, lame, shear, A, B):
     Returns (sigma, eta, D, F): principal stresses and cohesive strains (m, 3), the derivative
     of the principal stresses with respect to the principal strains (m, 3, 3) and the undamaged
     potential sqrt(A tr(eta)^2 + B |dev eta|^2) (m)."""
-    m = e.shape[0]
-    lame, shear, A, B = _per_point(m, lame, shear, A, B)
-    tr = e.sum(axis=1)
-    s = lame[:, None] * tr[:, None] + 2.0 * shear[:, None] * e    # trial principal stresses
-    best = 0.5 * (s * e).sum(axis=1)                               # energy of eta = 0
-    eta = np.zeros((m, 3))
-    pot = np.zeros(m)
-    support = np.zeros((m, 3), dtype=bool)
-    for mask in SUPPORTS:
-        k = int(mask.sum())
-        c1, c2 = k * lame + 2.0 * shear, 2.0 * shear
-        m1, m2 = k * (A - B / 3.0) + B, B
-        s_S = s[:, mask]
-        par = s_S.sum(axis=1) / math.sqrt(k)
-        perp = s_S - par[:, None] / math.sqrt(k)
-        a1, a2 = m1 * par * par, m2 * (perp * perp).sum(axis=1)
-        idx = np.flatnonzero(a1 / (m1 * m1) + a2 / (m2 * m2) > d * d)   # dual norm on the support > d
-        if idx.size == 0:
-            continue
-        a1, a2, dd = a1[idx], a2[idx], d[idx]
-        c1, c2, m1, m2 = c1[idx], c2[idx], m1[idx], m2[idx]
-        # root of g(F) = a1 / (c1 F + d m1)^2 + a2 / (c2 F + d m2)^2 - 1 (convex, decreasing):
-        # Newton from a lower bound increases monotonically to the root
-        F = np.maximum(np.maximum((np.sqrt(a1) - dd * m1) / c1, (np.sqrt(a2) - dd * m2) / c2), 0.0)
-        for _ in range(100):
-            u1, u2 = c1 * F + dd * m1, c2 * F + dd * m2
-            g = a1 / (u1 * u1) + a2 / (u2 * u2) - 1.0
-            step = np.maximum(g, 0.0) / (2.0 * (a1 * c1 / u1 ** 3 + a2 * c2 / u2 ** 3))
-            F += step
-            if np.all(step <= 1.0e-15 * F):
-                break
-        u1, u2 = c1 * F + dd * m1, c2 * F + dd * m2
-        eta_S = (F * par[idx] / u1)[:, None] / math.sqrt(k) + (F / u2)[:, None] * perp[idx]
-        cand = np.zeros((idx.size, 3))
-        cand[:, mask] = eta_S
-        el = e[idx] - cand
-        energy = 0.5 * (lame[idx] * el.sum(axis=1) ** 2 + 2.0 * shear[idx] * (el * el).sum(axis=1)) + dd * F
-        # An admissible stationary point on a support that contains the current one replaces it
-        # without comparing energies: it minimises over a larger set, so its energy is not higher,
-        # but where a direction just opens the two energies differ by less than round-off, and
-        # keeping the smaller support there makes the stress jump (by the stiffness times that
-        # direction's cohesive strain) between neighbouring strains.
-        contains = ~(support[idx] & ~mask).any(axis=1)
-        better = (eta_S >= 0.0).all(axis=1) & (F > 0.0) & (contains | (energy < best[idx]))
-        sel = idx[better]
-        best[sel] = energy[better]
-        eta[sel] = cand[better]
-        pot[sel] = F[better]
-        support[sel] = mask
-    sigma = s - (lame[:, None] * eta.sum(axis=1)[:, None] + 2.0 * shear[:, None] * eta)
-    # dsigma/de = C - C X, (C + d Hess F)_SS X_S = C_S on the support
-    C = lame[:, None, None] * np.ones((3, 3)) + 2.0 * shear[:, None, None] * np.eye(3)
-    D = C.copy()
-    # At the onset of opening (a kink of the stress) the system below is singular to working
-    # precision; the elastic stiffness is a one-sided derivative there.
-    act = np.flatnonzero(pot > 1.0e-10 * np.sqrt(np.minimum(A, B)) * np.abs(e).max(axis=1))
-    if act.size:
-        Aa, Ba = A[act, None], B[act, None]
-        M_eta = (Aa - Ba / 3.0) * eta[act].sum(axis=1)[:, None] + Ba * eta[act]
-        Fa = pot[act]
-        hess = ((Aa[:, :, None] - Ba[:, :, None] / 3.0) * np.ones((3, 3)) + Ba[:, :, None] * np.eye(3)) \
-            / Fa[:, None, None] - M_eta[:, :, None] * M_eta[:, None, :] / (Fa ** 3)[:, None, None]
-        Ca = C[act]
-        H = Ca + d[act, None, None] * hess
-        on = support[act]
-        pair = on[:, :, None] & on[:, None, :]
-        H = np.where(pair, H, 0.0) + np.where(on, 0.0, 1.0)[:, :, None] * np.eye(3)[None]
-        rhs = np.where(on[:, :, None], Ca, 0.0)
-        D[act] = Ca - Ca @ np.linalg.solve(H, rhs)
-    return sigma, eta, D, pot
+    sigma, eta, D, pot = _kernels.principal_state(e, d, lame, shear, A, B)
+    return sigma, eta, D.reshape(-1, 3, 3), pot
 
 
-def _per_point(m, *values):
-    """PRIVATE: each value (number or array of m per-point values) as an array of m values."""
-    return [np.broadcast_to(np.asarray(value, dtype=float), (m,)) for value in values]
+def crack_frame_strengths(f_t, f_s, f_c):
+    """(f_t, f_s, f_c) of the "r2_crack_frame" potential as arrays or numbers: ``f_t`` the uniaxial tensile
+    strength and ``f_c`` the compressive strength along an open crack (numbers or arrays of per-point
+    values) and ``f_s`` the shear strength of the crack plane (a number). All have to be positive."""
+    if not (np.all(np.asarray(f_t) > 0.0) and f_s > 0.0 and np.all(np.asarray(f_c) > 0.0)):
+        raise ValueError("r2_crack_frame needs f_t > 0, f_s > 0 and f_c > 0.")
+    return np.asarray(f_t, dtype=float), float(f_s), np.asarray(f_c, dtype=float)
 
 
-def coupled_state(e, d, v0, creep, n_exp, lame, shear, A, B, start=None, tol=1.0e-12, max_iter=60):
+def crack_frame_release(lame, shear):
+    """Default of the bound k of "r2_crack_frame" (the strain released in the crack plane relative to the
+    opening) for the Lame constants ``lame`` and ``shear``: 1, or (1 - nu) / (2 nu) = (lame + 2 shear) / (2 lame)
+    where that is smaller (a Poisson ratio nu above 1/3). Up to this value a closed crack has the stiffness
+    of intact material under a compressive strain normal to it."""
+    return min(1.0, (lame + 2.0 * shear) / (2.0 * lame)) if lame > 0.0 else 1.0
+
+
+def crack_frame_indicator(stress, f_t):
+    """Strength indicator of "r2_crack_frame" for intact material (no crack plane yet) and principal
+    stresses ``stress`` (m, 3): negative inside the strength surface, zero on it. The norm of the
+    tensile principal stresses over f_t, minus 1."""
+    return _kernels.crack_frame_indicator(stress, f_t)
+
+
+def crack_normals(plane):
+    """Unit normals (m, 3) from the stored Mandel vectors ``plane`` (m, 6) of n n^T, and which
+    points have one (m,). The tensor, and not n, is stored because it has no sign: the transfer of the
+    history to a refined mesh interpolates it per component. A point has a normal if the trace of
+    its tensor exceeds 1/2; the normal is the principal direction of the largest principal value."""
+    return _kernels.crack_normals(plane)
+
+
+def orientation_normals(orientation, minimum=1.0e-3, ratio=2.0):
+    """Unit crack normals (m, 3) of the phase-field crack from its orientation tensors ``orientation``
+    (m, 6, Mandel), and where they are defined (m,). The tensor is T = ell^2 q q^T + ell^4 H H, with q the
+    gradient of the phase field and H its second gradient: its largest principal direction is the crack
+    normal, on the flanks of the band (q) and on its centre line, where q vanishes (H). The normal is
+    defined where the largest principal value exceeds ``minimum`` and ``ratio`` times the next one; the
+    update uses the defaults."""
+    return _kernels.orientation_normals(orientation, float(minimum), float(ratio))
+
+
+def crack_frame_state(e, d, lame, shear, f_t, f_s, f_c, normal, release, tol=1.0e-12, max_iter=200):
+    """Solution of "r2_crack_frame" at points with a crack, for Mandel trial strains ``e`` (m, 6), damage
+    ``d`` (m), unit crack normals ``normal`` (m, 3) and ``lame``, ``shear``, ``f_t``, ``f_s``, ``f_c``
+    (numbers or arrays (m) of per-point values); ``release`` is the number k below.
+
+    With n the normal and t_1, t_2 in the crack plane, the cohesive strain has an opening a = n . eta n, a
+    slip gamma_k = 2 n . eta t_k and a strain M = (t_k . eta t_l) in the crack plane, with the potential
+
+        F = d sqrt(f_t^2 a^2 + f_s^2 |gamma|^2 + f_t^2 |M_+|^2 + f_c^2 |M_-|^2),
+
+    M_+ and M_- the positive and negative parts of M, and the constraints a >= 0 (a crack does not
+    interpenetrate) and |M_i| <= k a for the principal values M_i of M (the strain in the plane is
+    released in proportion to the opening, and not in a closed crack). The local problem, the minimum of
+    (e - eta) : C : (e - eta) / 2 + F(eta) over the admissible eta, is convex.
+
+    The material is isotropic, so M has the principal directions of the trial strain in the crack plane and
+    the slip the direction of its shear on the plane: the unknowns are x = (a, M_1, M_2) and |gamma|. With
+    rho = d / (F / d) they solve a problem that is quadratic per combination of the signs of M_1 and M_2
+    and of the constraints that are active:
+
+    * neither bound active (4 combinations of signs): the matrix is diagonal plus lame 1 1^T and is inverted
+      by the Sherman-Morrison formula. An admissible solution of one of them is the minimizer.
+    * otherwise a principal value lies on its bound, M_i = +-k a (12 combinations, with the other one free
+      or on its bound as well), or a = 0 and M = 0. The admissible solution whose multipliers of the active
+      bounds are non-negative (the optimality conditions) is the minimizer; where round-off leaves none or
+      several, the one of lowest energy.
+
+    The energies are taken relative to x = 0, -s . x + x K x / 2 + rho x W x / 2 with s the trial stress, K the
+    elastic and W the strength matrix of the frame, which do not cancel where x is small against e. A point
+    stays elastic where the limit of rho F(rho) / d as rho -> infinity (the level of the trial stress in the
+    strength surface with the bounds) is at most d; elsewhere rho is the only root of rho F(rho) / d - d,
+    found by Newton's method in log(rho) inside a bracket.
+
+    Returns a dict with ``stress`` and ``eta`` (m, 6), the consistent ``tangent`` (m, 6, 6), ``potential``
+    (F / d, zero at points that stay elastic), ``drive`` (the part of F / d from the opening, the slip and
+    M_+: the work of the tensile and shear stresses), ``elastic_energy``, ``opening`` (largest principal
+    value of eta) and ``plane`` (m, 6, the Mandel vector of n n^T of its principal direction)."""
+    return _kernels.crack_frame_state(e, d, lame, shear, f_t, f_s, f_c, normal, float(release), float(tol),
+                                      int(max_iter))
+
+
+def coupled_state(e, d, v0, creep, n_exp, lame, shear, A, B, start=None, tol=1.0e-12, max_iter=60,
+                  roundoff=1.0e-14):
     """Principal-space solution with creep: principal creep increments v (m, 3) with
     v = creep |s|^(n - 1) s, s the deviator of the principal stresses of ``principal_state(e - v)``,
     from the start ``v0``. ``creep`` = dt gamma^(n + 1) / viscosity^n. ``start`` is the result of
     ``principal_state(e - v0, ...)`` if the caller has it. ``creep``, ``lame``, ``shear``, ``A``
-    and ``B`` are numbers or arrays (m) of per-point values.
+    and ``B`` are numbers or arrays (m) of per-point values. Converged where |v - g s| (g = creep |s|^(n - 1))
+    is at most ``tol`` max|e| plus ``roundoff`` n g (|lame| + 2 shear) max(|e|, |v|), the scale of its
+    round-off: s is the stress of strain differences, small against them where creep is fast.
 
     Returns (sigma, eta, D, F, v, converged): as ``principal_state``, with D the derivative of
     the principal stresses with respect to the trial principal strains e (creep included)."""
-    m = e.shape[0]
-    creep, lame, shear, A, B = _per_point(m, creep, lame, shear, A, B)
-    eye = np.eye(3)
-    p_dev = eye - 1.0 / 3.0
-    scale = np.abs(e).max(axis=1)
+    sigma, eta, D, pot, v, converged = _kernels.principal_coupled_state(
+        e, d, v0, creep, float(n_exp), lame, shear, A, B, None if start is None else tuple(start), float(tol),
+        int(max_iter), float(roundoff))
+    return sigma, eta, D.reshape(-1, 3, 3), pot, v, converged
 
-    def evaluate(rows, v_rows, known=None):
-        """[sigma, eta, D, F, s, g, residual] of the points ``rows`` at the creep increments ``v_rows``."""
-        if known is None:
-            known = principal_state(e[rows] - v_rows, d[rows], lame[rows], shear[rows], A[rows], B[rows])
-        sigma, eta, D, pot = known
-        s = sigma - sigma.mean(axis=1, keepdims=True)
-        g = creep[rows] * np.linalg.norm(s, axis=1) ** (n_exp - 1.0)
-        return [sigma, eta, D, pot, s, g, v_rows - g[:, None] * s]
 
-    def creep_slope(s, g):
-        """d(g s)/d sigma = g (P_dev + (n - 1) s s^T / |s|^2)."""
-        r2 = (s * s).sum(axis=1)
-        unit2 = s[:, :, None] * s[:, None, :] / np.where(r2 > 0.0, r2, 1.0)[:, None, None]
-        return g[:, None, None] * (p_dev[None] + (n_exp - 1.0) * unit2)
-
-    v = v0.copy()
-    state = evaluate(np.arange(m), v, start)
-    merit = (state[6] * state[6]).sum(axis=1)
-    converged = np.sqrt(merit) <= tol * scale
-    given_up = np.zeros(m, dtype=bool)
-    # the creep increment of the stress at v0 (limited by the strength, unlike the creep-only v0) where it is closer
-    rows = np.flatnonzero(~converged)
-    if rows.size:
-        v_trial = v[rows] - state[6][rows]
-        trial = evaluate(rows, v_trial)
-        merit_trial = (trial[6] * trial[6]).sum(axis=1)
-        ok = merit_trial < merit[rows]
-        v[rows[ok]] = v_trial[ok]
-        merit[rows[ok]] = merit_trial[ok]
-        for field, value in zip(state, trial):
-            field[rows[ok]] = value[ok]
-        converged = np.sqrt(merit) <= tol * scale
-    for _ in range(max_iter):
-        todo = np.flatnonzero(~converged & ~given_up)
-        if todo.size == 0:
-            break
-        jacobian = eye[None] + creep_slope(state[4][todo], state[5][todo]) @ state[2][todo]
-        step = np.linalg.solve(jacobian, -state[6][todo][:, :, None])[:, :, 0]
-        alpha = np.ones(todo.size)
-        pending = np.arange(todo.size)          # positions in todo without an accepted step
-        for _ in range(30):
-            rows = todo[pending]
-            v_trial = v[rows] + alpha[pending, None] * step[pending]
-            trial = evaluate(rows, v_trial)
-            merit_trial = (trial[6] * trial[6]).sum(axis=1)
-            ok = merit_trial <= (1.0 - 1.0e-4 * alpha[pending]) * merit[rows]
-            accepted = rows[ok]
-            v[accepted] = v_trial[ok]
-            merit[accepted] = merit_trial[ok]
-            for field, value in zip(state, trial):
-                field[accepted] = value[ok]
-            pending = pending[~ok]
-            if pending.size == 0:
-                break
-            alpha[pending] *= 0.5
-        converged[todo] = np.sqrt(merit[todo]) <= tol * scale[todo]
-        if pending.size:
-            # no descent at round-off: accepted only if already there
-            rows = todo[pending]
-            converged[rows] = np.sqrt(merit[rows]) <= 1.0e3 * tol * scale[rows]
-            given_up[rows] = True
-    sigma, eta, D, pot, s, g, _ = state
-    D_total = D @ np.linalg.inv(eye[None] + creep_slope(s, g) @ D)
-    return sigma, eta, D_total, pot, v, converged
+def _inverse3(M):
+    """PRIVATE: inverses of the 3 x 3 matrices M (..., 3, 3), from the adjugate, as in the update. A
+    singular matrix gives non-finite entries instead of an exception, which would stall a parallel run
+    if raised on one rank only."""
+    M = np.asarray(M, dtype=float)
+    return _kernels.principal_inverse3(M).reshape(M.shape)
 
 
 class PrincipalCVEUpdate:
-    """Integration-point update of "r2_2L_PSD", called like the C++ kernel (flat arrays, Mandel
-    vectors of 6, tangents of 36). Writes ``stress``, ``eta``, ``strain_v``, ``tangent``,
-    ``elastic_energy``, ``psi``, ``lambda_v`` and ``lambda_c`` (the potential, 0); returns 0
-    (no fallback points). ``viscosity`` is the J2 stress scale (0: no creep), ``n_exp`` the
-    creep exponent. ``lame``, ``shear``, ``f_t`` and ``viscosity`` are numbers, or arrays with
-    one value per point of every call (spatially varying properties); ``f_s``, ``kappa`` and
-    ``n_exp`` are the same for all points.
+    """Integration-point update of "r2_opening" and "r2_crack_frame", called like the C++ kernel
+    (flat arrays, Mandel vectors of 6, tangents of 36). Writes ``stress``, ``eta``, ``strain_v``,
+    ``tangent``, ``elastic_energy``, ``psi``, ``lambda_v`` and ``lambda_c``; returns 0 (no fallback
+    points). ``lambda_c`` has two values per point for "r2_opening" (the potential, 0) and
+    ``CRACK_HISTORY_SLOTS`` for "r2_crack_frame": the driving force, the largest principal opening reached
+    and the Mandel vector of n n^T of its direction; the last two are read from ``lambda_c_old``
+    (the committed state), which no other failure type reads. ``viscosity`` is the J2 stress scale
+    (0: no creep), ``n_exp`` the creep exponent. ``lame``, ``shear``, ``f_t`` and ``viscosity`` are
+    numbers, or arrays with one value per point of every call (spatially varying properties);
+    ``f_s``, ``kappa`` and ``n_exp`` are the same for all points. The arrays the update writes,
+    ``strain`` included, have to be C-contiguous float64 arrays (a ``TypeError`` otherwise, as a copy
+    would not be written back).
+
+    "r2_crack_frame" needs ``f_c`` (the compressive strength along an open crack, a number or per-point
+    values), ``k_release`` (the bound of the strain in the crack plane relative to the opening) and
+    ``kappa_s`` (the residual stiffness of the total strain, as a fraction of the elastic stiffness), and
+    its call takes ``orientation``: the orientation tensors (points, 6) of the phase-field crack, see
+    :func:`orientation_normals` (``None``: the stored direction of the largest opening is the normal).
 
     A point at which a local iteration does not converge gets a non-finite stress and the elastic
     tangent, and no exception is raised: the residual of such a trial state is then non-finite
     on every rank, which the line search and the step control of the solver handle, whereas an
-    exception on a single rank stalls a parallel run.
+    exception on a single rank stalls a parallel run. A point with a non-finite strain keeps its
+    non-finite stress.
 
     ``plane_stress=True``: e_zz is solved from sigma_zz = 0 and written back into ``strain``; the
-    tangent is condensed, with zero zz row and column, as in the kernel."""
+    tangent is condensed, with zero zz row and column, as in the kernel. The tolerances below are read
+    at each call; the creep-only state uses those of ``ReducedCVEUpdate``, read when the update is built."""
 
     PLANE_STRESS_TOL = 1.0e-9       # |sigma_zz| relative to max(d f, |sigma_xx| + |sigma_yy|)
     PLANE_STRESS_ROUNDOFF = 1.0e-12  # ... plus this fraction of the elastic trial stress (its round-off)
     PLANE_STRESS_MAX_ITER = 60
+    COUPLED_TOL = 1.0e-12           # creep: |v - g(|s|) s| relative to max |e|
+    COUPLED_ROUNDOFF = 1.0e-14      # ... plus this fraction of n g (|lame| + 2 shear) max(|e|, |v|) (its round-off)
+    COUPLED_MAX_ITER = 60
+    CRACK_FRAME_TOL = 1.0e-12       # r2_crack_frame: |rho F / d - d| relative to d
+    CRACK_FRAME_MAX_ITER = 200
+
+    #: failure types solved in principal space
+    FAILURE_TYPES = ("r2_opening", "r2_crack_frame")
 
     def __init__(self, *, lame, shear, f_t, f_s, kappa, viscosity=0.0, n_exp=1.0, plane_stress=False,
-                 true_2d=False):
+                 true_2d=False, failure_type="r2_opening", f_c=None, k_release=None, kappa_s=None):
+        if failure_type not in self.FAILURE_TYPES:
+            raise ValueError(f"The principal-space update solves {self.FAILURE_TYPES}, not {failure_type!r}.")
+        self.failure_type = failure_type
         if true_2d:
-            raise NotImplementedError("r2_2L_PSD is not implemented for true_2d.")
+            raise NotImplementedError(f"{failure_type} is not implemented for true_2d.")
         lame, shear, f_t, viscosity = (np.asarray(value, dtype=float) for value in (lame, shear, f_t, viscosity))
         if not np.all((shear > 0.0) & (3.0 * lame + 2.0 * shear > 0.0)):
-            raise ValueError("r2_2L_PSD needs positive shear and bulk moduli.")
+            raise ValueError(f"{failure_type} needs positive shear and bulk moduli.")
         if not 0.0 < kappa <= 1.0:
             raise ValueError("kappa must satisfy 0 < kappa <= 1.")
         if np.any(viscosity < 0.0) or (np.any(viscosity > 0.0) and n_exp < 1.0):
-            raise ValueError("r2_2L_PSD needs viscosity >= 0 and a creep exponent n >= 1.")
+            raise ValueError(f"{failure_type} needs viscosity >= 0 and a creep exponent n >= 1.")
         self.lame, self.shear, self.kappa = lame, shear, float(kappa)
         self.viscosity, self.n_exp = viscosity, float(n_exp)
-        self.A, self.B = opening_strength_scales(f_t, f_s)
+        crack_frame = failure_type == "r2_crack_frame"
+        if crack_frame:
+            if np.any(viscosity > 0.0):
+                raise NotImplementedError("r2_crack_frame is not implemented with creep.")
+            if f_c is None or k_release is None or kappa_s is None:
+                raise ValueError("r2_crack_frame needs f_c, k_release and kappa_s.")
+            if not (k_release > 0.0 and 0.0 < kappa_s <= 1.0):
+                raise ValueError("r2_crack_frame needs k_release > 0 and 0 < kappa_s <= 1.")
+            # strengths (f_t, f_s) in the places of (A, B)
+            self.A, self.B, self.f_c = crack_frame_strengths(f_t, f_s, f_c)
+            self.k_release, self.kappa_s = float(k_release), float(kappa_s)
+        else:
+            self.A, self.B = opening_strength_scales(f_t, f_s)
+            if not np.all(within_opening_bound(f_t, f_s)):
+                raise ValueError("r2_opening requires f_t <= sqrt(2/3) f_s for f_t to be the uniaxial tensile strength.")
         self.plane_stress = bool(plane_stress)
         self.strength = np.maximum(f_t, float(f_s))
-        self.creep_only = None
-        if np.any(self.viscosity > 0.0):
-            # creep-only state of every point: the reduced update with unreachable strengths
-            self.creep_only = ReducedCVEUpdate(ReducedCVEMaterial(
-                nd=3, lame=self.lame, shear=self.shear, bulk=self.lame + 2.0 * self.shear / 3.0,
-                viscosity=self.viscosity, n_exp=self.n_exp, f_t=1.0e30, f_s=2.0e30, kappa=self.kappa,
-                failure_type="r2_2L"))
+        creep = bool(np.any(self.viscosity > 0.0))
+        # with creep, the creep-only state of every point is the reduced update with unreachable strengths
+        self._kernel = _kernels.PrincipalCohesiveViscoElasticKernels(
+            failure_type, self.kappa, self.n_exp, float(f_s), self.k_release if crack_frame else 0.0,
+            self.kappa_s if crack_frame else 0.0, self.plane_stress, creep_only_table(self.n_exp) if creep else None,
+            ReducedCVEUpdate.TOL, ReducedCVEUpdate.MAX_ITER)
+        # one value for all points, or one per point; r2_opening does not use f_c
+        self._properties = [np.ascontiguousarray(value, dtype=np.float64).reshape(-1)
+                            for value in (lame, shear, f_t, viscosity, self.f_c if crack_frame else 0.0,
+                                          self.A, self.B)]
 
     def __call__(self, strain, dt, damage, stress, eta, eta_old, strain_v, strain_v_old, tangent,
-                 elastic_energy, psi, lambda_v, lambda_c, lambda_c_old):
-        update = self._update_plane_stress if self.plane_stress else self._update_3d
-        return update(strain, dt, damage, stress, eta, eta_old, strain_v, strain_v_old, tangent,
-                      elastic_energy, psi, lambda_v, lambda_c, lambda_c_old)
-
-    # ------------------------------------------------------------------
-    # Internal Helpers
-    # ------------------------------------------------------------------
-
-    def _properties(self, rows, n):
-        """PRIVATE: (lame, shear, A, B, viscosity, strength) of the ``n`` points ``rows`` of the
-        call (all points for ``None``), as arrays of n values."""
-        values = (self.lame, self.shear, self.A, self.B, self.viscosity, self.strength)
-        return _per_point(n, *(v if np.ndim(v) == 0 or rows is None else v[rows] for v in values))
-
-    def _creep_only_update(self, rows):
-        """PRIVATE: the creep-only update of the points ``rows`` of the call (all for ``None``)."""
-        material = self.creep_only.material
-        if rows is None or np.ndim(material.viscosity) == 0:
-            return self.creep_only
-        return ReducedCVEUpdate(dataclasses.replace(
-            material, lame=material.lame[rows], shear=material.shear[rows], bulk=material.bulk[rows],
-            viscosity=material.viscosity[rows]))
-
-    def _update_plane_stress(self, strain, dt, damage, stress, eta, eta_old, strain_v, strain_v_old, tangent,
-                             elastic_energy, psi, lambda_v, lambda_c, lambda_c_old):
-        """PRIVATE: the update with e_zz solved from sigma_zz = 0, iterating on e_zz around the
-        3-D update: Newton steps with dsigma_zz/de_zz inside the bracket of known signs,
-        bisection when a step leaves it, the bracket grown geometrically until it holds a sign
-        change. Starts from the elastic plane-stress strain, the solution of every point
-        without creep and opening. (The reduced plane-stress update is not used for the
-        creep-only state: its tolerance scales with the strengths, unreachable here.)
-
-        The tolerance has a floor at the round-off of the stress: at an opened, almost broken
-        point with large strains the stress is the small difference of large strains, and its
-        round-off exceeds any tolerance relative to the degraded strength. Points that do not
-        converge get a non-finite stress (see ``_update_3d``)."""
-        n = damage.size
-        eps, old, dam = strain.reshape(n, 6), strain_v_old.reshape(n, 6), damage.reshape(n)
-        lame, mu, _, _, _, strength = self._properties(None, n)
-        d = np.clip(dam, self.kappa, 1.0)
-        widths = (("stress", 6), ("eta", 6), ("strain_v", 6), ("tangent", 36), ("energy", 1), ("psi", 1),
-                  ("lambda_v", 1), ("lambda_c", 2))
-        state = {name: np.zeros((n, width)) for name, width in widths}
-        z = old[:, 2] - lame / (lame + 2.0 * mu) * (eps[:, 0] - old[:, 0] + eps[:, 1] - old[:, 1])
-        lo, hi = np.full(n, -np.inf), np.full(n, np.inf)
-        scale = np.maximum(np.abs(eps[:, :2] - old[:, :2]).max(axis=1), 1.0e-6 * strength / mu)
-        rows = np.arange(n)
-        for it in range(self.PLANE_STRESS_MAX_ITER):
-            k = rows.size
-            trial = eps[rows]
-            trial[:, 2] = z[rows]
-            out = {name: np.zeros(k * width) for name, width in widths}
-            self._update_3d(trial.ravel(), dt, dam[rows], out["stress"], out["eta"], np.zeros(k * 6),
-                            out["strain_v"], old[rows].ravel(), out["tangent"], out["energy"], out["psi"],
-                            out["lambda_v"], out["lambda_c"], np.zeros(k * 2), rows=rows)
-            for name, width in widths:
-                state[name][rows] = out[name].reshape(k, width)
-            s = state["stress"][rows]
-            r, slope = s[:, 2], state["tangent"][rows, 14]
-            tol = self.PLANE_STRESS_TOL * np.maximum(d[rows] * strength[rows], np.abs(s[:, 0]) + np.abs(s[:, 1])) \
-                + self.PLANE_STRESS_ROUNDOFF * (lame[rows] + 2.0 * mu[rows]) * np.abs(trial - old[rows]).max(axis=1)
-            open_ = np.abs(r) >= tol            # False where the 3-D update failed (non-finite stress)
-            if not open_.any():
-                rows = rows[:0]
-                break
-            rows, r, slope = rows[open_], r[open_], slope[open_]
-            lo[rows] = np.where(r < 0.0, np.maximum(lo[rows], z[rows]), lo[rows])
-            hi[rows] = np.where(r > 0.0, np.minimum(hi[rows], z[rows]), hi[rows])
-            with np.errstate(divide="ignore", invalid="ignore"):
-                newton = np.where(slope > 0.0, z[rows] - r / slope, np.nan)
-            inside = np.isfinite(newton) & (lo[rows] < newton) & (newton < hi[rows])
-            bracketed = np.isfinite(lo[rows]) & np.isfinite(hi[rows])
-            with np.errstate(invalid="ignore"):
-                middle = 0.5 * (lo[rows] + hi[rows])
-            grown = z[rows] - np.sign(r) * scale[rows] * 2.0 ** it
-            z[rows] = np.where(inside, newton, np.where(bracketed, middle, grown))
-        state["stress"][rows] = np.nan          # not converged
-        failed = np.flatnonzero(~np.isfinite(state["stress"]).all(axis=1))
-        state["tangent"][failed] = _elastic_mandel(lame[failed], mu[failed]).reshape(-1, 36)
-        eps[:, 2] = z
-        _condense_zz(state["tangent"])
-        stress.reshape(n, 6)[:], tangent.reshape(n, 36)[:] = state["stress"], state["tangent"]
-        eta.reshape(n, 6)[:] = state["eta"]
-        strain_v.reshape(n, 6)[:] = state["strain_v"]
-        elastic_energy.reshape(n)[:] = state["energy"][:, 0]
-        psi.reshape(n)[:] = state["psi"][:, 0]
-        lambda_v.reshape(n)[:] = state["lambda_v"][:, 0]
-        lambda_c.reshape(n, 2)[:] = state["lambda_c"]
+                 elastic_energy, psi, lambda_v, lambda_c, lambda_c_old, orientation=None):
+        if orientation is not None and self.failure_type != "r2_crack_frame":
+            raise ValueError(f"{self.failure_type} takes no orientation.")
+        self._kernel(strain, float(dt), damage, *self._properties, stress, eta, strain_v, strain_v_old, tangent,
+                     elastic_energy, psi, lambda_v, lambda_c, lambda_c_old, orientation,
+                     self.PLANE_STRESS_TOL, self.PLANE_STRESS_ROUNDOFF, self.PLANE_STRESS_MAX_ITER,
+                     self.COUPLED_TOL, self.COUPLED_ROUNDOFF, self.COUPLED_MAX_ITER, self.CRACK_FRAME_TOL,
+                     self.CRACK_FRAME_MAX_ITER)
         return 0
-
-    def _update_3d(self, strain, dt, damage, stress, eta, eta_old, strain_v, strain_v_old, tangent,
-                   elastic_energy, psi, lambda_v, lambda_c, lambda_c_old, rows=None):
-        """PRIVATE: the update for a given strain with three normal components; ``rows`` are the
-        points of the call these arrays hold (all for ``None``)."""
-        n = damage.size
-        lame, mu, A, B, viscosity, _ = self._properties(rows, n)
-        gamma = math.sqrt(1.5)
-        e = strain.reshape(n, 6) - strain_v_old.reshape(n, 6)
-        d = np.clip(damage.reshape(n), self.kappa, 1.0)
-        sig, eta_out, tan = stress.reshape(n, 6), eta.reshape(n, 6), tangent.reshape(n, 36)
-        if self.creep_only is not None:
-            self._creep_only_update(rows)(strain, dt, damage, stress, eta, eta_old, strain_v, strain_v_old, tangent,
-                                          elastic_energy, psi, lambda_v, lambda_c, lambda_c_old)
-        else:
-            sig[:] = 2.0 * mu[:, None] * e
-            sig[:, :3] += lame[:, None] * e[:, :3].sum(axis=1)[:, None]
-            tan[:] = _elastic_mandel(lame, mu).reshape(n, 36)
-            strain_v.reshape(n, 6)[:] = strain_v_old.reshape(n, 6)
-            elastic_energy.reshape(n)[:] = 0.5 * (sig * e).sum(axis=1)
-            lambda_v.reshape(n)[:] = 0.0
-        eta_out[:] = 0.0
-        psi.reshape(n)[:] = 0.0
-        lambda_c.reshape(n, 2)[:] = 0.0
-        # opening needs a principal stress above d sqrt(A) at the creep-only state; bound from the invariants
-        mean = sig[:, :3].sum(axis=1) / 3.0
-        dev = sig.copy()
-        dev[:, :3] -= mean[:, None]
-        with np.errstate(invalid="ignore"):
-            idx = np.flatnonzero(np.isfinite(sig).all(axis=1)       # a non-finite strain keeps its non-finite stress
-                                 & (mean + math.sqrt(2.0 / 3.0) * np.linalg.norm(dev, axis=1) > d * np.sqrt(A)))
-        if idx.size == 0:
-            return 0
-        ei = e[idx]
-        T = np.empty((idx.size, 3, 3))
-        for a in range(3):
-            T[:, a, a] = ei[:, a]
-        for comp, (a, b) in zip((3, 4, 5), SHEAR_PAIRS):
-            T[:, a, b] = T[:, b, a] = ei[:, comp] / SQRT2
-        w, Q = np.linalg.eigh(T)
-        # Mandel vectors of n_i n_i
-        P = np.empty((idx.size, 3, 6))
-        for i in range(3):
-            P[:, i, :3] = Q[:, :, i] ** 2
-            for comp, (a, b) in zip((3, 4, 5), SHEAR_PAIRS):
-                P[:, i, comp] = SQRT2 * Q[:, a, i] * Q[:, b, i]
-        # creep-only principal creep increments (coaxial with e)
-        v = np.einsum("pik,pk->pi", P, strain_v.reshape(n, 6)[idx] - strain_v_old.reshape(n, 6)[idx])
-        sigma, eta_p, D, pot = principal_state(w - v, d[idx], lame[idx], mu[idx], A[idx], B[idx])
-        act = pot > 0.0
-        if not act.any():
-            return 0
-        idx, w, Q, P, v = idx[act], w[act], Q[act], P[act], v[act]
-        sigma, eta_p, D, pot = sigma[act], eta_p[act], D[act], pot[act]
-        if self.creep_only is not None:
-            visc = viscosity[idx]
-            creep = np.where(visc > 0.0, float(dt) * gamma ** (self.n_exp + 1.0)
-                             / np.where(visc > 0.0, visc, 1.0) ** self.n_exp, 0.0)
-            sigma, eta_p, D, pot, v, converged = coupled_state(w, d[idx], v, creep, self.n_exp, lame[idx], mu[idx],
-                                                               A[idx], B[idx], start=(sigma, eta_p, D, pot))
-            # not converged: non-finite stress (below), which the line search and the step control
-            # of the solver treat on all ranks together; an exception on one rank would not be
-            sigma[~converged] = np.nan
-            strain_v.reshape(n, 6)[idx] = strain_v_old.reshape(n, 6)[idx] + np.einsum("pi,pik->pk", v, P)
-            lambda_v.reshape(n)[idx] = np.linalg.norm(v, axis=1) / gamma
-        else:
-            converged = np.ones(idx.size, dtype=bool)
-        sig[idx] = np.einsum("pi,pik->pk", sigma, P)
-        eta_out[idx] = np.einsum("pi,pik->pk", eta_p, P)
-        t = np.einsum("pij,pik,pjl->pkl", D, P, P)
-        scale = np.abs(w).max(axis=1)
-        for i, j in ((0, 1), (0, 2), (1, 2)):
-            # unit shears (n_i n_j + n_j n_i) / sqrt(2)
-            G = np.empty((idx.size, 6))
-            G[:, :3] = SQRT2 * Q[:, :, i] * Q[:, :, j]
-            for comp, (a, b) in zip((3, 4, 5), SHEAR_PAIRS):
-                G[:, comp] = Q[:, a, i] * Q[:, b, j] + Q[:, b, i] * Q[:, a, j]
-            gap = w[:, i] - w[:, j]
-            close = np.abs(gap) <= 1.0e-7 * scale
-            theta = np.where(close, D[:, i, i] - D[:, i, j],
-                             (sigma[:, i] - sigma[:, j]) / np.where(close, 1.0, gap))
-            t += theta[:, None, None] * G[:, :, None] * G[:, None, :]
-        tan[idx] = t.reshape(idx.size, 36)
-        failed = idx[~converged]
-        tan[failed] = _elastic_mandel(lame[failed], mu[failed]).reshape(-1, 36)
-        el = w - v - eta_p
-        elastic_energy.reshape(n)[idx] = 0.5 * (lame[idx] * el.sum(axis=1) ** 2 + 2.0 * mu[idx] * (el * el).sum(axis=1))
-        psi.reshape(n)[idx] = pot
-        lambda_c.reshape(n, 2)[idx, 0] = pot
-        return 0
-
-
-def _elastic_mandel(lame, shear):
-    """PRIVATE: isotropic elastic stiffnesses (m, 6, 6) in Mandel form for per-point ``lame`` and ``shear`` (m)."""
-    C = np.zeros((lame.size, 6, 6))
-    C[:, :3, :3] = lame[:, None, None]
-    C[:, np.arange(6), np.arange(6)] += 2.0 * shear[:, None]
-    return C

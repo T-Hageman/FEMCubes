@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field as dataclass_field
 import math
 from time import perf_counter
 from types import MappingProxyType
@@ -14,7 +14,7 @@ from mpi4py import MPI
 import numpy as np
 import ufl
 
-from femcubes.core.mesh._mesh_dofs import FieldDefinition, _MeshDOFs
+from femcubes.core.mesh._mesh_dofs import _STANDARD_FIELD_FAMILIES, FieldDefinition, _MeshDOFs
 from femcubes.core.mesh.refinement.config import RefinementConfig
 from femcubes.core.mesh.refinement.quadrature import (
     QuadratureReconstruction,
@@ -22,6 +22,7 @@ from femcubes.core.mesh.refinement.quadrature import (
     reconstruct_scalar_quadrature_samples,
 )
 from femcubes.core.mesh.refinement.topology import RefinedMeshArtifacts
+from femcubes.core.utils.mpi_utils import mprint
 
 
 @dataclass(frozen=True)
@@ -31,30 +32,38 @@ class FieldTransferSnapshot:
     Function objects intentionally remain references to the source-mesh
     storage. The registry mappings and step membership are copied so later
     live-wrapper mutation cannot change the transaction contract.
+    ``support_cells`` lists, for quadrature fields with an admissible range
+    that are restricted to part of the domain, the local (owned and ghost)
+    source cells they live on; only children of these cells are clipped.
     """
 
     source_mesh: Any
     fields: Mapping[str, fem.Function]
     field_definitions: Mapping[str, FieldDefinition]
     step_fields: Mapping[int, tuple[str, ...]]
+    support_cells: Mapping[str, np.ndarray] = dataclass_field(default_factory=dict)
 
     def __post_init__(self) -> None:
         fields = dict(self.fields)
         definitions = dict(self.field_definitions)
         steps = {step: tuple(names) for step, names in self.step_fields.items()}
         _validate_snapshot_contract(self.source_mesh, fields, definitions, steps)
+        supports = {name: np.asarray(cells, dtype=np.int32) for name, cells in dict(self.support_cells).items()}
+        if not set(supports) <= set(fields):
+            raise ValueError(f"Support cells given for unknown fields: {sorted(set(supports) - set(fields))}.")
         object.__setattr__(self, "fields", MappingProxyType(fields))
         object.__setattr__(self, "field_definitions", MappingProxyType(definitions))
         object.__setattr__(self, "step_fields", MappingProxyType(steps))
+        object.__setattr__(self, "support_cells", MappingProxyType(supports))
 
     @property
     def standard_field_names(self) -> tuple[str, ...]:
-        """Return registered CG/DG field names in stable registration order."""
+        """Return registered CG/DG (and CG_Bubble) field names in stable registration order."""
 
         return tuple(
             name
             for name, definition in self.field_definitions.items()
-            if definition.family in {"CG", "DG"}
+            if definition.family in _STANDARD_FIELD_FAMILIES
         )
 
     @property
@@ -77,6 +86,11 @@ class FieldTransferDiagnostic:
     ``search_seconds`` is zero for transfers using refinement ancestry. Direct
     copies are timed separately from interpolation. Exact
     repartitioning migration reports only its overall ``transfer_seconds``.
+
+    ``global_clipped_values`` counts, for a quadrature field with an
+    admissible range, the scalar values of owned split children (on the
+    field's support) that the transfer moved to that range; it is ``None``
+    for fields without a range.
     """
 
     name: str
@@ -102,6 +116,7 @@ class FieldTransferDiagnostic:
     synchronization_seconds: float = 0.0
     diagnostics_seconds: float = 0.0
     copy_seconds: float = 0.0
+    global_clipped_values: int | None = None
 
 
 @dataclass(frozen=True)
@@ -140,7 +155,7 @@ class TransferredFieldState:
         standard_names = {
             name
             for name, definition in definitions.items()
-            if definition.family in {"CG", "DG"}
+            if definition.family in _STANDARD_FIELD_FAMILIES
         }
         if not standard_names.issubset(field_names) or not field_names.issubset(definition_names):
             missing = sorted(standard_names - field_names)
@@ -190,11 +205,19 @@ def snapshot_registered_fields(mesh_wrapper) -> FieldTransferSnapshot:
     try:
         # Restricted fields take part as parent-mesh proxies; global fields are not transferred.
         fields, definitions, step_fields = mesh_wrapper._refinement_field_registry()
+        # Children outside the support of a restricted field are discarded on installation: they are not clipped.
+        support_cells = {}
+        for name, definition in definitions.items():
+            if _has_admissible_range(definition):
+                support = mesh_wrapper.Get_Field_Support(name)
+                if not support.is_full:
+                    support_cells[name] = support.parent_cells
         snapshot = FieldTransferSnapshot(
             source_mesh=mesh_wrapper.mesh,
             fields=fields,
             field_definitions=definitions,
             step_fields=step_fields,
+            support_cells=support_cells,
         )
     except Exception as exc:
         snapshot = None
@@ -218,13 +241,19 @@ def transfer_standard_fields(
     artifacts: RefinedMeshArtifacts,
     config: RefinementConfig | None = None,
 ) -> TransferredFieldState:
-    """Transfer every registered CG/DG field to a detached refined mesh.
+    """Transfer every registered CG/DG (and CG_Bubble) field to a detached refined mesh.
 
     Unchanged cells retain their coefficients directly. Only children of
     split parents, including conformity closure, require interpolation.
     DOLFINx evaluates the coarse function in each child's known parent cell
     and applies the destination interpolation operator without point searches.
-    Source functions and live mesh-wrapper registries remain intact.
+    This reproduces CG and DG fields exactly (the children's spaces contain
+    the parent's polynomials). For CG_Bubble fields it reproduces the
+    quadratic part exactly; the bubbles of a parent are not in the space of
+    its children, so their part is interpolated (continuous across all
+    children, as both sides of a new edge or face evaluate the same parent
+    polynomial). Source functions and live mesh-wrapper registries remain
+    intact.
     """
 
     if not isinstance(snapshot, FieldTransferSnapshot):
@@ -395,7 +424,10 @@ def transfer_quadrature_fields(
     Unchanged cells retain their original samples without reconstruction.
     Only parents of split children are reconstructed into a same-shaped DG
     function, then evaluated directly in those parents. Components are flattened
-    in C order, and reconstruction runs in bounded batches. Owned source
+    in C order, and reconstruction runs in bounded batches. For a field with
+    an admissible range (``lower_bound``, ``upper_bound`` of its definition),
+    the values of the split children are then clipped to that range; the
+    number of values clipped is printed when it is not zero. Owned source
     coefficients and the input detached state remain intact.
     """
 
@@ -468,6 +500,8 @@ def transfer_quadrature_fields(
         interpolation_seconds = 0.0
         copy_seconds = 0.0
         synchronization_seconds = 0.0
+        bounded = _has_admissible_range(definition)
+        clip_counts = (0, 0, 0.0)
         if artifacts.report.occurred:
             stage_start = perf_counter()
             source_field.x.scatter_forward()
@@ -556,6 +590,8 @@ def transfer_quadrature_fields(
             try:
                 stage_start = perf_counter()
                 _interpolate_from_parent_cells(reconstructed, destination, plan)
+                if bounded:
+                    clip_counts = _clip_split_children(destination, plan, definition, snapshot.support_cells.get(name))
                 interpolation_seconds = perf_counter() - stage_start
                 stage_start = perf_counter()
                 _copy_unchanged_cell_coefficients(source_field, destination, plan)
@@ -567,6 +603,15 @@ def transfer_quadrature_fields(
                 f"quadrature interpolation for field '{name}'",
                 local_error,
             )
+        if bounded:
+            clipped = int(comm.allreduce(clip_counts[0], op=MPI.SUM))
+            if clipped:
+                computed = int(comm.allreduce(clip_counts[1], op=MPI.SUM))
+                largest = float(comm.allreduce(clip_counts[2], op=MPI.MAX))
+                mprint(
+                    f"  Refinement transfer of '{name}': clipped {clipped} of {computed} values computed for split cells "
+                    f"to its admissible range {_format_range(definition)} (largest change {largest:.3e})."
+                )
         stage_start = perf_counter()
         destination.x.scatter_forward()
         synchronization_seconds += perf_counter() - stage_start
@@ -611,6 +656,7 @@ def transfer_quadrature_fields(
             copy_seconds=copy_seconds,
             synchronization_seconds=synchronization_seconds,
             diagnostics_seconds=diagnostics_seconds,
+            global_clipped_values=clipped if bounded else None,
         )
 
     transferred_fields = {
@@ -738,6 +784,45 @@ def _copy_unchanged_cell_coefficients(source, destination, plan):
         target_values[target_dofmap.list[cells]] = source_values[
             source_dofmap.list[plan.parent_cells[cells]]
         ]
+
+
+def _has_admissible_range(definition: FieldDefinition) -> bool:
+    """PRIVATE: Whether a field declares a lower or an upper limit of its values."""
+
+    return definition.lower_bound is not None or definition.upper_bound is not None
+
+
+def _format_range(definition: FieldDefinition) -> str:
+    """PRIVATE: The admissible range of a field as text, e.g. ``[0, inf)``."""
+
+    lower = "(-inf" if definition.lower_bound is None else f"[{definition.lower_bound:g}"
+    upper = "inf)" if definition.upper_bound is None else f"{definition.upper_bound:g}]"
+    return f"{lower}, {upper}"
+
+
+def _clip_split_children(field, plan, definition, support_cells=None):
+    """PRIVATE: Clip the values of split children to the field's admissible range.
+
+    Owned and ghost children alike, so that ghosts agree with their owners
+    before the synchronization; with ``support_cells``, only children of
+    those source cells. Returns, over the owned children clipped, the number
+    of scalar values changed, the number of values, and the largest change.
+    """
+
+    cells = plan.split_cells
+    if support_cells is not None:
+        cells = cells[np.isin(plan.parent_cells[cells], support_cells)]
+    dofmap = field.function_space.dofmap
+    values = field.x.array.reshape(-1, dofmap.index_map_bs)
+    blocks = dofmap.list[cells].reshape(-1)
+    computed = values[blocks]
+    clipped = np.clip(computed, definition.lower_bound, definition.upper_bound)
+    values[blocks] = clipped
+    topology = field.function_space.mesh.topology
+    owned = np.repeat(cells < topology.index_map(topology.dim).size_local, dofmap.list.shape[1])
+    change = np.abs(clipped[owned] - computed[owned])
+    moved = change > 0.0  # a non-finite value is not clipped; the finiteness check rejects it
+    return int(np.count_nonzero(moved)), int(change.size), float(change[moved].max(initial=0.0))
 
 
 def _populate_reconstructed_dg_field(

@@ -34,7 +34,6 @@ dependencies = [
     "mpi4py>=4.1",
     "numpy>=2.3",
     "scipy>=1.16",
-    "numba>=0.63",
     "threadpoolctl>=3.6",
     "h5py>=3.15",
     "matplotlib>=3.10",
@@ -87,9 +86,10 @@ python_files = ["test_*.py", "*_test.py"]
 python_classes = ["Test*"]
 python_functions = ["test_*"]
 addopts = ["--strict-markers", "--tb=short", "--disable-warnings"]
-filterwarnings = [
-    "ignore:.*faster on contiguous arrays:numba.core.errors.NumbaPerformanceWarning",
-]
+# Test output (tmp_path, also the default output_dir of every test, see conftest.py): keep only the folders of the
+# failed tests of the last run, outside the repository
+tmp_path_retention_count = 1
+tmp_path_retention_policy = "failed"
 markers = [
     "slow: long-running test outside the other categories",
     "integration: integration test",

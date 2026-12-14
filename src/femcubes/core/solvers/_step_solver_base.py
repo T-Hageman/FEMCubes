@@ -11,21 +11,20 @@ from petsc4py import PETSc
 
 from femcubes.core.utils.mpi_utils import comm, mprint
 from femcubes.core.solvers._lin_solvers import _LinSolvers
+from femcubes.core.solvers._line_search import (
+    SEARCH_OPTIONS,
+    SearchProblem,
+    TrialPath,
+    backtracking,
+    exact,
+    full_step,
+    wolfe,
+)
 
 
-@dataclass(frozen=True)
-class LineSearchOutcome:
-    """Outcome of one Newton residual-backtracking line search.
-
-    ``alpha`` is the accepted step length, ``nonfinite_trials`` the number of
-    trial step lengths whose residual merit was NaN or infinite, and
-    ``merit_decreased`` whether the accepted step reduced the merit below its
-    starting value.
-    """
-
-    alpha: float
-    nonfinite_trials: int
-    merit_decreased: bool
+#: The search of a step that lists none in ``Step_Line_Searches``, per method (the trust-region methods have none).
+DEFAULT_LINE_SEARCHES = {"Newton": "Backtracking", "NewtonTrustRegion": "TrustRegion", "NewtonContinuation": "TrustRegion",
+                         "LBFGS": "Wolfe"}
 
 
 @dataclass(frozen=True)
@@ -60,108 +59,102 @@ class _StepSolverBase(_LinSolvers):
     # Internal Helpers
     # ------------------------------------------------------------------
 
-    def _perform_residual_backtracking(self, F_old, du, step, residual_evaluator, update_solution, limited=False):
-        """PRIVATE: Backtrack using the supplied residual and incremental update; with ``limited``, along the path
-        ``u0 + limit(alpha du)`` of ``_limit_positive_update`` (evaluated at ``u0``) instead of ``u0 + alpha du``."""
-        phi0 = 0.5 * F_old.norm()**2
-        mprint(f"\t\tStarting Line Search: Initial merit = {phi0:.6e}")
-        if phi0 <= 1.0e-30:
-            mprint("\t\t\tAccepted alpha = 0.000000")
-            self.last_line_search_outcome = LineSearchOutcome(0.0, 0, True)
-            return 0.0
+    def _step_line_search(self, step):
+        """PRIVATE: The search of ``step``: its entry of ``Step_Line_Searches``, else the default of its method
+        (``"TrustRegion"`` for the trust-region methods). Steps outside the step range resolve as Newton steps."""
+        entry = self.StepLineSearches.get(step)
+        if entry is not None:
+            return entry[0]
+        return DEFAULT_LINE_SEARCHES[self.SolverMethod.get(step, "Newton")]
 
-        alpha = 1.0
-        alpha_min = float(self.LineSearch_Lims[0])
-        shrink = 0.5
-        alpha_prev = 0.0
-        best_alpha = 0.0
-        best_phi = phi0
-        merit_tol = 1.0e-12 * phi0
-        nonfinite_trials = 0
-        applied = None          # limited path: the increment from u0 that is currently applied
+    def _line_search_type(self, step):
+        """PRIVATE: The search the solver of ``step`` runs: ``"None"`` with ``line_search = False``, else
+        ``_step_line_search``."""
+        return self._step_line_search(step) if self.LineSearch else "None"
 
-        def move_to(target):
-            nonlocal alpha_prev, applied
-            if limited:
-                if applied is not None:         # back to u0, where the limiting is evaluated
-                    applied.scale(-1.0)
-                    update_solution(applied, step)
-                    self._destroy_petsc_object(applied)
-                    applied = None
-                if target > 0.0:
-                    applied = self._copy_scaled_vector(du, target)
-                    self._limit_positive_update(applied, step)
-                    update_solution(applied, step)
-            else:
-                change = self._copy_scaled_vector(du, target - alpha_prev)
-                try:
-                    update_solution(change, step)
-                finally:
-                    self._destroy_petsc_object(change)
-            alpha_prev = target
+    def _line_search_options(self, step, search):
+        """PRIVATE: The options of ``search`` for ``step``: those of its ``Step_Line_Searches`` entry when that entry is
+        this search, else the defaults; the limits default to ``line_search_lims`` (read at the time of the search)."""
+        entry = self.StepLineSearches.get(step)
+        given = entry[1] if entry is not None and entry[0] == search else {}
+        options = {key: given.get(key, default) for key, default in SEARCH_OPTIONS[search].items()}
+        if options.get("Limits", ()) is None:
+            options["Limits"] = self.LineSearch_Lims
+        return options
 
-        try:
-            while alpha >= alpha_min:
-                move_to(alpha)
+    def _run_line_search(self, search, F0, direction, step, *, evaluate=None, update=None, limited=None,
+                         wolfe_tolerance=None, prefer_residual=False, return_step=False):
+        """PRIVATE: Run one line search of ``_line_search`` from the current state and return the accepted step length.
 
-                F_trial = residual_evaluator(step)
-                phi = 0.5 * F_trial.norm()**2
-                mprint(f"\t\t\tTrial alpha = {alpha:.6f}, |F|2 = {phi:.6e}")
-                if not np.isfinite(phi):
-                    nonfinite_trials += 1
+        ``search`` is ``"Backtracking"``, ``"Wolfe"``, ``"Exact"`` or ``"None"``, with the options of ``step``
+        (``_line_search_options``). ``evaluate(step)`` (default ``physics.Get_Fvec``) and ``update(increment, step)``
+        (default ``_update_solution``) give the residual and the update of the solver. ``limited`` selects the limited
+        trial path of Backtracking (default: whether the step has limited fields) and, only when True, the limited
+        full step of ``"None"``. ``wolfe_tolerance`` replaces the curvature tolerance of the Wolfe search, and
+        ``prefer_residual`` keeps its lowest-residual curvature trial. With Newton's method, an update that is not a
+        descent direction of the energy (``F . d >= 0``) is searched with Backtracking instead of Wolfe; the exact
+        search falls back to the default search of the method for such a direction. The outcome is stored in
+        ``last_line_search_outcome`` (not for ``"None"``). With ``return_step`` the result is ``(alpha, applied)``,
+        ``applied`` the increment actually applied when it is not ``alpha d`` (the exact search applies a pending
+        Dirichlet increment in full), else None; the caller owns it.
+        """
+        evaluate = self.physics.Get_Fvec if evaluate is None else evaluate
+        update = self._update_solution if update is None else update
+        applied = None
+        if search == "None":
+            problem = SearchProblem(F0, direction, step, evaluate, update, self.LineSearch_Lims)
+            alpha = full_step(problem, limit=self._limit_positive_update if limited is True else None).alpha
+        else:
+            outcome, applied = self._search(search, F0, direction, step, evaluate, update, limited, wolfe_tolerance,
+                                            prefer_residual)
+            self.last_line_search_outcome = outcome
+            alpha = outcome.alpha
+        return (alpha, applied) if return_step else alpha
 
-                if phi < best_phi:
-                    best_phi = phi
-                    best_alpha = alpha
+    def _search(self, search, F0, direction, step, evaluate, update, limited, wolfe_tolerance, prefer_residual):
+        """PRIVATE: The outcome of one search and the increment it applied when that is not ``alpha d``."""
+        options = self._line_search_options(step, search)
+        problem = SearchProblem(F0, direction, step, evaluate, update, options["Limits"])
+        method = self.SolverMethod.get(step, "Newton")
+        if search == "Wolfe" and method != "LBFGS":
+            psi0 = F0.dot(direction)
+            if not np.isfinite(psi0) or psi0 >= 0.0:
+                mprint(f"\t\tNot a descent direction (F.p = {psi0:.6e}): Backtracking")
+                return self._search("Backtracking", F0, direction, step, evaluate, update, limited, None, False)
+        if search == "Backtracking":
+            limited = self._has_limited_fields(step) if limited is None else limited
+            path = TrialPath(problem, limit=self._capped_path_limit(direction, step) if limited else None)
+            return backtracking(problem, path), None
+        if search == "Wolfe":
+            tolerance = options["Tolerance"] if wolfe_tolerance is None else wolfe_tolerance
+            return wolfe(problem, tolerance, options["Max_Trials"], options["Max_Residual_Growth"],
+                         prefer_residual=prefer_residual), None
+        if search == "Exact":
+            default = DEFAULT_LINE_SEARCHES[method]
 
-                if phi <= phi0 - merit_tol:
-                    mprint(f"\t\t\tAccepted alpha = {alpha:.6f}")
-                    self.last_line_search_outcome = LineSearchOutcome(alpha, nonfinite_trials, True)
-                    return alpha
+            def fallback(F_start):
+                mprint(f"\t\tNot a descent direction: {default}")
+                return self._search(default, F_start, direction, step, evaluate, update, limited, None, False)[0]
 
-                alpha *= shrink
+            return exact(problem, options["Tolerance"], self._dirichlet_rows(step), fallback)
+        raise ValueError(f"Unknown line search '{search}'.")
 
-            if best_alpha > 0.0 and best_alpha != alpha_prev:
-                move_to(best_alpha)
+    def _dirichlet_rows(self, step):
+        """PRIVATE: The owned local rows of the step vector under Dirichlet conditions (none for physics without them)."""
+        rows = getattr(self.physics, "Get_Dirichlet_Rows", None)
+        return np.empty(0, dtype=np.int64) if rows is None else np.asarray(rows(step), dtype=np.int64)
 
-            mprint(f"\t\t\tAccepted alpha = {alpha_prev:.6f}")
-            self.last_line_search_outcome = LineSearchOutcome(alpha_prev, nonfinite_trials, best_phi < phi0)
-            return alpha_prev
-        finally:
-            if applied is not None:
-                self._destroy_petsc_object(applied)
+    def _capped_path_limit(self, direction, step):
+        """PRIVATE: The limit of the trial increments ``alpha d`` of a limited search path: scaled by the
+        ``Max_Field_Update`` factor of the full direction ``d`` (computed once, so that the trial steps scale with
+        ``alpha``), then limited towards the bounds of ``Positive_Fields`` and ``Fraction_Fields`` at the base state."""
+        factor = self._update_cap_factor(direction, step)
 
-    def _apply_innerstep_line_search(
-        self,
-        solver_method,
-        F,
-        direction,
-        step,
-        *,
-        tight_recovery=False,
-    ):
-        """PRIVATE: Apply the configured update policy for either solver."""
-        if not self.LineSearch:
-            self._update_solution(direction, step)
-            return 1.0
+        def limit(increment, requested_step):
+            self._apply_cap_factor(increment, factor)
+            self._limit_bounded_update(increment, requested_step)
 
-        if solver_method == "Newton":
-            return self.Perform_LineSearch(F, direction, step)
-        if solver_method == "LBFGS":
-            if tight_recovery:
-                return self.Perform_LBFGS_LineSearch(
-                    F,
-                    direction,
-                    step,
-                    curvature_tolerance=(
-                        self.LBFGS_RecoveryLineSearchTolerance
-                    ),
-                    prefer_residual=True,
-                )
-            return self.Perform_LBFGS_LineSearch(F, direction, step)
-        raise ValueError(
-            f"Unsupported nonlinear solver method '{solver_method}'."
-        )
+        return limit
 
     def _residual_state(self, F, step, residual_scale):
         """PRIVATE: Evaluate the common absolute and relative criteria."""
@@ -291,8 +284,14 @@ class _StepSolverBase(_LinSolvers):
         iteration,
         residual_scale,
         iteration_start,
+        initial_norm,
     ):
-        """PRIVATE: Report and validate one method-independent residual."""
+        """PRIVATE: Report and validate one method-independent residual.
+
+        A solve diverges when its residual exceeds 1e4 times ``initial_norm``, its residual at iteration 0 (``None``
+        at iteration 0 itself). The reference of ``rel_tol`` is not used for this: it comes from the first pass, in
+        which the step may have had nothing to solve.
+        """
         residual = self._residual_state(F, step, residual_scale)
         mprint(
             f"\t\tIteration {iteration:2d}: "
@@ -315,14 +314,14 @@ class _StepSolverBase(_LinSolvers):
         if (
             not residual.converged
             and iteration > 0
-            and residual.relative > 1.0e4
+            and residual.norm / (initial_norm + 1.0e-16) > 1.0e4
         ):
             mprint(
                 f"\t\tWARNING: Diverging residual in step {step}!"
             )
             mprint(
                 f"\t\tCurrent RMS residual: {residual.norm:.6e}, "
-                f"Relative: {residual.relative:.6e}"
+                f"at iteration 0 of this solve: {initial_norm:.6e}"
             )
             raise RuntimeError(
                 f"Staggered step {step} diverged after "
@@ -380,6 +379,39 @@ class _StepSolverBase(_LinSolvers):
         """
         if not self._has_limited_fields(step):
             return
+        self._apply_cap_factor(du, self._update_cap_factor(du, step))
+        self._limit_bounded_update(du, step)
+
+    def _update_cap_factor(self, du, step):
+        """PRIVATE: The factor ``tanh(m) / m`` of ``Max_Field_Update`` for the update ``du`` of ``step`` (collective).
+
+        ``m`` is the largest change of a ``Max_Field_Update`` field relative to its cap, over all ranks. Returns
+        None when no such field changes (no scaling).
+        """
+        mesh = self.physics.mesh
+        field_names = mesh.step_fields.get(step, [])
+        offsets = mesh.get_step_block_offsets(step)
+        with du.localForm() as loc_du:
+            increment = loc_du.array
+            ratio = 0.0
+            for field_name, start, end in zip(field_names, offsets, offsets[1:]):
+                if field_name in self.MaxFieldUpdate and end > start:
+                    ratio = max(ratio, float(np.max(np.abs(increment[start:end]))) / self.MaxFieldUpdate[field_name])
+        ratio = comm.allreduce(ratio, op=MPI.MAX)
+        return np.tanh(ratio) / ratio if ratio > 0.0 else None
+
+    @staticmethod
+    def _apply_cap_factor(du, factor):
+        """PRIVATE: Scale the whole update by the factor of ``_update_cap_factor`` (nothing for None): a damped Newton
+        step that keeps the direction."""
+        if factor is None:
+            return
+        with du.localForm() as loc_du:
+            loc_du.array[:] *= factor
+
+    def _limit_bounded_update(self, du, step):
+        """PRIVATE: The log-space limiting of ``Positive_Fields`` and ``Fraction_Fields`` of ``_limit_positive_update``,
+        evaluated at the current field values (owned entries of the step's block layout)."""
         bounded = set(self.PositiveFields) | set(self.FractionFields)
         mesh = self.physics.mesh
         field_names = mesh.step_fields.get(step, [])
@@ -394,15 +426,6 @@ class _StepSolverBase(_LinSolvers):
         offsets = mesh.get_step_block_offsets(step)
         with du.localForm() as loc_du:
             increment = loc_du.array
-            # Damped Newton: scale the whole update by tanh(m) / m, m = the largest change of a
-            # Max_Field_Update field relative to its cap (all ranks); this keeps the Newton direction.
-            ratio = 0.0
-            for field_name, start, end in zip(field_names, offsets, offsets[1:]):
-                if field_name in self.MaxFieldUpdate and end > start:
-                    ratio = max(ratio, float(np.max(np.abs(increment[start:end]))) / self.MaxFieldUpdate[field_name])
-            ratio = comm.allreduce(ratio, op=MPI.MAX)
-            if ratio > 0.0:
-                increment[:] *= np.tanh(ratio) / ratio
             for field_name, start, end in zip(field_names, offsets, offsets[1:]):
                 if field_name not in bounded:
                     continue
@@ -418,16 +441,6 @@ class _StepSolverBase(_LinSolvers):
     def _update_solution(self, du, step):
         """PRIVATE: Push a linear-solver increment back into the mesh fields."""
         self.physics.mesh.update_step_from_vector(du, step)
-
-    def _update_solution_scaled(self, du, scale, step):
-        """PRIVATE: Apply a scaled update and release the temporary vector.
-        NOTE: This is needed to avoid memory leaks due to PETSc allocating 
-        a temporary vector but never freeing it uf done in a single-line-statement"""
-        scaled_du = self._copy_scaled_vector(du, scale)
-        try:
-            self._update_solution(scaled_du, step)
-        finally:
-            self._destroy_petsc_object(scaled_du)
 
     def _copy_scaled_vector(self, vec, scale):
         """PRIVATE: Return an owned vector copy scaled by ``scale``."""

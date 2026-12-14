@@ -52,8 +52,9 @@ class ViscoElastic(BaseModel):
 
     .. rubric:: Fields
 
-    * ``u``: displacement :math:`\mathbf{u}`, vector CG of order
-      ``Field_Orders["u"]``, solved in step ``Solution_Steps["u"]``.
+    * ``u``: displacement :math:`\mathbf{u}`, vector field of order
+      ``Field_Orders["u"]`` and family ``Field_Families["u"]`` (``"CG"``,
+      the default, or ``"CG_Bubble"``), solved in step ``Solution_Steps["u"]``.
     * ``v``, ``a``, ``uOld``, ``vOld``, ``aOld``: Newmark velocity,
       acceleration and committed values, as in :doc:`linear_elastic`.
     * ``sigma``: Cauchy stress from the return map (undegraded with
@@ -110,7 +111,9 @@ class ViscoElastic(BaseModel):
     :math:`f = \sqrt{\tfrac{d}{2}\,\mathbf s:\mathbf s}` (:math:`\mathbf s` the
     deviatoric stress; :math:`f=\sqrt{3J_2}` for :math:`d=3`, :math:`d=2` with
     ``true_2d``), and :math:`\Lambda = 0` while :math:`f` of the trial stress
-    is below :math:`10^{-6}` Pa. ``Visc_Type="Newtonian"`` sets
+    is below :math:`10^{-6}` Pa or the creep of the step would change the
+    stress by less than :math:`10^{-11}` of the trial stress (the tolerance of
+    the local Newton iteration). ``Visc_Type="Newtonian"`` sets
     :math:`n=1`, :math:`\eta_\mathrm{vp} = d\,\eta` (so
     :math:`\dot{\boldsymbol\varepsilon}^v = \mathbf s/(2\eta)`);
     ``"Glen"`` sets :math:`n` = ``Glen_n`` and
@@ -157,6 +160,7 @@ class ViscoElastic(BaseModel):
         class Params(ParamsTemplate):
             dim = 2                          # REQUIRED: 2 or 3
             Field_Orders = {"u": 2}          # REQUIRED: polynomial order of u
+            Field_Families = {"u": "CG"}     # OPTIONAL (default "CG"): family of u, "CG" or "CG_Bubble" (order 2)
             Solution_Steps = {"u": 0}        # REQUIRED: staggered step solving u
             gravity = -9.81                  # REQUIRED: acceleration along the last axis (m/s^2)
             Newmark_Beta = 0.25              # REQUIRED: Newmark beta (-)
@@ -286,12 +290,13 @@ class ViscoElastic(BaseModel):
         return _make_viscoelastic_kernels(self.viscosity, self.plastic_n, self.lame, self.shear, self.true_2d)
         
     def Create_Fields(self, params, mesh):
-        mesh.Add_Vector_Field("u", "Displacement [m]", "CG", params.Field_Orders["u"], params.dim, domain=self.domain)
-        mesh.Add_Vector_Field("uOld", "Old Displacement [m]", "CG", params.Field_Orders["u"], params.dim, domain=self.domain)
-        mesh.Add_Vector_Field("v", "Velocity [m/s]", "CG", params.Field_Orders["u"], params.dim, domain=self.domain)
-        mesh.Add_Vector_Field("vOld", "Old Velocity [m/s]", "CG", params.Field_Orders["u"], params.dim, domain=self.domain)
-        mesh.Add_Vector_Field("a", "Acceleration [m/s²]", "CG", params.Field_Orders["u"], params.dim, domain=self.domain)
-        mesh.Add_Vector_Field("aOld", "Old Acceleration [m/s²]", "CG", params.Field_Orders["u"], params.dim, domain=self.domain)
+        family = mesh.Get_Field_Family("u", ("CG", "CG_Bubble"))
+        mesh.Add_Vector_Field("u", "Displacement [m]", family, params.Field_Orders["u"], params.dim, domain=self.domain)
+        mesh.Add_Vector_Field("uOld", "Old Displacement [m]", family, params.Field_Orders["u"], params.dim, domain=self.domain)
+        mesh.Add_Vector_Field("v", "Velocity [m/s]", family, params.Field_Orders["u"], params.dim, domain=self.domain)
+        mesh.Add_Vector_Field("vOld", "Old Velocity [m/s]", family, params.Field_Orders["u"], params.dim, domain=self.domain)
+        mesh.Add_Vector_Field("a", "Acceleration [m/s²]", family, params.Field_Orders["u"], params.dim, domain=self.domain)
+        mesh.Add_Vector_Field("aOld", "Old Acceleration [m/s²]", family, params.Field_Orders["u"], params.dim, domain=self.domain)
 
         mesh.Add_Quadrature_Field("sigma", "Stress field [Pa]", (6,1), domain=self.domain)
         mesh.Add_Quadrature_Field("dsigma_dStrainMandel", "dsigma/dStrainMandel field [-]", (6,6), domain=self.domain)

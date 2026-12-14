@@ -224,14 +224,31 @@ class BaseModel:
         return float(np.real(np.asarray(raw_value).reshape(-1)[0]))
 
     def _weak_time_window_active(self, time_constant, dt_constant, t_min, t_max) -> bool:
-        """PRIVATE: Evaluate the standard model activation time window."""
+        """PRIVATE: Evaluate the standard model activation time window.
+
+        The step from ``time`` to ``time + dt`` is active when it lies in [t_min, t_max]. Both ends are compared with
+        the tolerance of ``_time_switch_tolerance``, so that a clock or a switching time that is not exact in floating
+        point cannot leave a step in neither of two adjoining windows, nor put it in both.
+        """
         time = self._weak_constant_value(time_constant)
         dt = self._weak_constant_value(dt_constant)
-        if t_max is not None and time + dt > t_max:
+        if t_max is not None and time + dt > t_max + self._time_switch_tolerance(t_max, dt):
             return False
-        if t_min is not None and time < t_min:
+        if t_min is not None and time < t_min - self._time_switch_tolerance(t_min, dt):
             return False
         return True
+
+    @staticmethod
+    def _time_switch_tolerance(switch_time, dt) -> float:
+        """PRIVATE: Tolerance for comparing the clock with a switching time: 1e-6 of the step, plus four units in the
+        last place of the switching time (which only matters for steps below about 1e-9 of the time).
+
+        The clock accumulates the steps, and a switching time computed by the user (e.g. U / rate) is rounded; both
+        stay far below this tolerance in practice (after 1e4 steps of 0.1 the clock is off by 1.6e-9 of a step).
+        The tolerance is below half a step whenever the step exceeds about ten units in the last place of the
+        switching time, so a step never falls into two adjoining windows.
+        """
+        return 1.0e-6 * abs(dt) + 4.0 * float(np.spacing(abs(float(switch_time))))
     
     def commit(self) -> None:
         """Commit the converged solution (e.g. copy fields to ``*_old``).

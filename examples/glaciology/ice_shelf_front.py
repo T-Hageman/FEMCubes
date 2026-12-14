@@ -12,7 +12,7 @@ Two cases:
 * ``uniform`` -- the mean of the profile, -11 C, everywhere.
 
 The crevasses are dry: the ocean pressure acts on the front and the base,
-not in the cracks.
+not in the cracks. Gravity and the ocean pressure act in full from t = 0.
 
 Run with::
 
@@ -72,7 +72,6 @@ def build_params(case: str = "profile", ell: float = 10.0, days: float = 10.0, q
         Notch_Positions: tuple = tuple(np.arange(0.5 * NOTCH_SPACING, SHELF_LENGTH, NOTCH_SPACING))  # Notch centres along x (m)
         Notch_Width: float = 0.5        # (m)
         Notch_Depth: float = 10.0       # Depth below the surface (m)
-        Quadrature_Degree: int = 3      # Quadrature degree of the point-wise fields (stresses, internal variables)
 
         ## Mesh refinement: refine where the cohesive strain etaNorm (written by the solid model) appears
         MeshRefinement = RefinementConfig(
@@ -102,7 +101,7 @@ def build_params(case: str = "profile", ell: float = 10.0, days: float = 10.0, q
         Materials["Ice"] = {
             "ell": ell,                 # Phase-field length scale (m)
             "f_s": 1.5e6,               # Strength in compression (Pa) of the strength surface
-            "FailureType": "r2_2L_PSD",  # Cohesive strength surface: opening-only (principal directions)
+            "FailureType": "r2_opening",  # Cohesive strength surface: opening-only (principal directions)
             "PF_formulation": "AT2",    # Phase-field crack density
             "kappa": 1.0e-3,            # Residual stiffness of fully damaged material (-)
             "LE_Damping": 1.0e4,        # Damping coefficient (Pa s/m^2)
@@ -161,7 +160,7 @@ def build_params(case: str = "profile", ell: float = 10.0, days: float = 10.0, q
         rel_tol: float = 1e-5           # Converged when the RMS residual is below rel_tol times that after the first update ...
         abs_tol: float = 1e-1           # ... or below abs_tol (N/m)
 
-        ## Time: gravity and the ocean act from t = 0; steps of up to 3 hours
+        ## Time: gravity and the ocean act in full from t = 0 (no spin-up); steps of up to 3 hours
         start_time: float = 0.0
         end_time: float = days * 86400.0
         dt: float = 3 * 3600.0
@@ -169,20 +168,18 @@ def build_params(case: str = "profile", ell: float = 10.0, days: float = 10.0, q
         Newmark_Gamma: float = 1.0
         # "Measure": a step whose Crack_Length_Change (from the phase-field model) exceeds Target_Change (2 ell)
         # is repeated with dt divided by dt_cut_factor (down to dt_min); otherwise dt grows by 1.2 per step up to
-        # dt_list[0] (dt_max is used only without time_list).
+        # dt_max.
         TimeStepControl = {"Type": "Measure",
-                           "time_list": [0.0],
-                           "dt_list": [3 * 3600.0],
                            "dt_min": 1.0e-3,
-                           "dt_max": 3 * 3600.0,
+                           "dt_max": dt,
                            "dt_cut_factor": 10.0,
                            "Measure": "Crack_Length_Change",
                            "Target_Change": 2.0 * ell
         }
 
-        ## Output: field files and live plots
-        output_dir: str = None          # Folder of the field files (None: no files written)
-        write_vtk: bool = False
+        ## Output: time history file and live plots
+        output_dir: str = str(results_dir / "Data") if results_dir is not None else None  # time_data.hdf5 (global measures)
+        write_vtk: bool = False         # No field files
         write_hdf5: bool = False
         Plot_Fields: list = ["phasefield", "sigma_xx", "u_y", "T"]  # Fields plotted during the run
         Plot_Measures: list = [("t", "Crack_Depth")]  # Global measures plotted as (x, y); "t" is the time

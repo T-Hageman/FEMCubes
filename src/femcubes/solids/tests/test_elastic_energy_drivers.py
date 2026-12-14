@@ -6,6 +6,7 @@ import ufl
 
 from femcubes.core.mesh.mesh import Mesh
 from femcubes.core.physics.physics import Physics
+from femcubes.core.utils.maths_utils import crack_density_constant
 from femcubes.solids.tests.test_split_viscoelastic import _build_params, _integral
 
 
@@ -35,6 +36,8 @@ def _build(kind, split, dim, true_2d, *, consistent=False, order=1, formulation=
     params.Materials["Ice"].update(Viscosity=1e50, Inertia=False, PF_formulation=formulation)
     if formulation in ("AT1", "HO-AT1"):  # history irreversibility needs AT2/HO-AT2
         params.Models["pf"]["Irreversible_Method"] = "Penalty"
+    if formulation.startswith("HO"):  # the HO variants need a quadratic phase field
+        params.Field_Orders["phasefield"] = 2
     params.Field_Orders["u"] = order
     params.dim = dim
     if dim == 3:
@@ -168,7 +171,7 @@ def test_shared_stress_driver_preserves_threshold_and_normalization(kind, formul
     if formulation in ("AT2", "HO-AT2"):
         expected = max(strength-1, 0) if kind == "LinearElastic" else strength-1
     else:
-        expected = 0.75*strength
+        expected = 2.0/crack_density_constant(formulation)*strength  # 0.75 for AT1
     for consistent in (False, True):
         _, mesh, _, model = _build(kind, "Stress-Based", 2, True,
                                    consistent=consistent, formulation=formulation)

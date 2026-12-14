@@ -28,6 +28,7 @@ __all__ = [
     "install_refined_mesh_state",
     "migrate_repartitioned_fields",
     "refine_from_indicator",
+    "refresh_mesh_plot",
     "normalize_refinement_config",
     "refine_mesh_topology",
     "repartition_mesh",
@@ -117,6 +118,10 @@ _PUBLIC_EXPORTS = {
     "refine_from_indicator": (
         "femcubes.core.mesh.refinement.manager",
         "refine_from_indicator",
+    ),
+    "refresh_mesh_plot": (
+        "femcubes.core.mesh.refinement.manager",
+        "refresh_mesh_plot",
     ),
     "resolve_owned_child_input_positions": (
         "femcubes.core.mesh.refinement.markers",
@@ -212,6 +217,7 @@ if TYPE_CHECKING:
         RefinementInstallResult,
         install_refined_mesh_state,
         refine_from_indicator,
+        refresh_mesh_plot,
     )
     from femcubes.core.mesh.refinement.topology import (
         RefinedMeshArtifacts,

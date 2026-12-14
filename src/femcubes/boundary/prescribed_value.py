@@ -36,7 +36,11 @@ class PrescribedValue(BaseModel):
     * The condition is active while :math:`t \geq t_\mathrm{min}` and
       :math:`t + \Delta t \leq t_\mathrm{max}`, with :math:`t` the start of
       the step; outside the window the field is free on the boundary.
-      A change of activation triggers a rebuild of the forms.
+      Both limits are compared with a tolerance of
+      :math:`10^{-6}\,\Delta t`, so that adjoining windows hand over
+      without a gap or an overlap also when a switching time is not exact
+      in floating point. A change of activation triggers a rebuild of the
+      forms.
     * DG fields are not constrained (no condition is returned).
     * The optional ``domain`` names the (sub)domain the boundary bounds and
       is checked on construction.

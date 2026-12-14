@@ -4,6 +4,7 @@ Results/*
 .vscode/
 __pycache__/
 Results_*
+FEMCubes-dev.code-workspace
 
 # Package / build artifacts
 *.egg-info/

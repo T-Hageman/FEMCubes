@@ -294,6 +294,94 @@ def _run_mpi_linear_elastic_step_gmres_linesearch() -> None:
     assert final_norm < initial_norm
 
 
+def _run_mpi_exact_line_search_prescribed_increment() -> None:
+    """Newton and l-BFGS with the exact search on a block pulled by a prescribed rate: the pending Dirichlet increment
+    of the first iteration is applied before the search on the ranks that own the Dirichlet rows, and both reach the
+    solution of Newton with backtracking."""
+    from mpi4py import MPI
+
+    from femcubes.core.utils.mpi_utils import comm, size, isolate_jit_cache
+
+    isolate_jit_cache()
+    if size < 2:
+        raise RuntimeError("Solver MPI checks require at least 2 ranks.")
+
+    def solve(method, search):
+        params = _build_linear_elastic_params(use_line_search=True)
+        params.Models["BC_Right"] = {"Type": "Boundary:PrescribedRate", "boundary": "right", "field": "u_x",
+                                     "value": 0.0, "rate": 1.0e-3}
+        params.Step_Solvers = {0: method}
+        params.Step_Line_Searches = {0: search}
+        params.max_it = 30
+        mesh = Mesh(params)
+        physics = Physics(mesh, params)
+        physics.Initialize_Fields()
+        rows = comm.allreduce(len(physics.Get_Dirichlet_Rows(0)) > 0, op=MPI.LOR)
+        solver = StepSolver(params, physics)
+        solver.Solve_Step()
+        u = mesh.fields["u"]
+        owned = u.x.array[: u.function_space.dofmap.index_map.size_local * u.function_space.dofmap.index_map_bs].copy()
+        return solver, owned, rows
+
+    _reference, u_reference, _rows = solve("Newton", "Backtracking")
+    scale = comm.allreduce(float(np.max(np.abs(u_reference), initial=0.0)), op=MPI.MAX)
+    assert scale > 0.0
+    for method in ("Newton", "LBFGS"):
+        solver, u, has_rows = solve(method, "Exact")
+        assert has_rows
+        assert solver.last_line_search_outcome.search == "Exact"
+        difference = comm.allreduce(float(np.max(np.abs(u - u_reference), initial=0.0)), op=MPI.MAX)
+        assert difference <= 1.0e-8 * scale, (method, difference, scale)
+        alphas = comm.allgather(solver.last_line_search_outcome.alpha)
+        assert len(set(alphas)) == 1, alphas
+
+
+def _run_mpi_exact_line_search_dirichlet_rows_on_one_rank() -> None:
+    """The exact search with Dirichlet rows on rank 0 only, the other ranks owning none: all ranks take the same
+    collective steps (an array access on some ranks only would leave a stale cached norm on the others), with and
+    without a pending Dirichlet increment, and accept the minimizer of a quadratic energy."""
+    from mpi4py import MPI
+    from petsc4py import PETSc
+
+    from femcubes.core.solvers._line_search import SearchProblem, exact
+    from femcubes.core.utils.mpi_utils import comm, rank, size
+
+    if size < 2:
+        raise RuntimeError("Solver MPI checks require at least 2 ranks.")
+    n_local = 4
+    rows = np.array([0], dtype=np.int64) if rank == 0 else np.empty(0, dtype=np.int64)
+
+    def ghosted(values):
+        vector = PETSc.Vec().createGhost(np.empty(0, dtype=PETSc.IntType), size=(n_local, PETSc.DECIDE), comm=comm)
+        vector.setArray(values)
+        return vector
+
+    # Energy 0.5 sum a (u - c)^2, so F = a (u - c); a = 1 on the Dirichlet row, where F is the mismatch u - c
+    weights = np.where(np.isin(np.arange(n_local), rows), 1.0, 2.0 + np.arange(n_local))
+    target = 0.1 * (rank + 1) * np.arange(1, n_local + 1)
+    for pending in (0.0, 0.5):
+        start = np.zeros(n_local)
+        start[rows] = target[rows] + pending
+        state = ghosted(start)
+
+        def evaluate(step):
+            return ghosted(weights * (state.getArray(readonly=True) - target))
+
+        def update(increment, step):
+            state.axpy(1.0, increment)
+
+        F0 = evaluate(0)
+        direction = ghosted(-F0.getArray(readonly=True) / weights)
+        problem = SearchProblem(F0, direction, 0, evaluate, update, [1.0e-3, 1.0])
+        outcome, applied = exact(problem, 1.0e-2, rows, fallback=lambda F: pytest.fail("not a descent direction"))
+        assert outcome.search == "Exact"
+        assert comm.allgather(outcome.alpha) == [1.0] * size, comm.allgather(outcome.alpha)
+        error = comm.allreduce(float(np.max(np.abs(state.getArray(readonly=True) - target))), op=MPI.MAX)
+        assert error <= 1.0e-12, (pending, error)
+        has_applied = comm.allgather(applied is not None)
+        assert has_applied == [pending > 0.0] * size, (pending, has_applied)
+
+
 def _run_mpi_time_solver_linear_elastic() -> None:
     from mpi4py import MPI
 
@@ -395,12 +483,18 @@ def _run_mpi_case(case_name: str) -> None:
         "linear-elastic-step-lu": _run_mpi_linear_elastic_step_lu,
         "stokes-step-lu": _run_mpi_stokes_step_lu,
         "linear-elastic-step-gmres-linesearch": _run_mpi_linear_elastic_step_gmres_linesearch,
+        "exact-line-search-prescribed-increment": _run_mpi_exact_line_search_prescribed_increment,
+        "exact-line-search-dirichlet-rows-on-one-rank": _run_mpi_exact_line_search_dirichlet_rows_on_one_rank,
         "time-linear-elastic": _run_mpi_time_solver_linear_elastic,
         "time-linear-elastic-refinement": _run_mpi_time_solver_linear_elastic_refinement,
     }
     if case_name not in cases:
         raise ValueError(f"Unknown MPI solver case '{case_name}'.")
     cases[case_name]()
+
+
+#: Seconds after which an MPI check counts as hung (a deadlock between ranks would otherwise stall the test run)
+MPI_CHECK_TIMEOUT = 600
 
 
 def _run_mpi_subprocess(case_name: str) -> None:
@@ -422,13 +516,18 @@ def _run_mpi_subprocess(case_name: str) -> None:
     if os.geteuid() == 0:
         cmd.insert(1, "--allow-run-as-root")
 
-    result = subprocess.run(
-        cmd,
-        cwd=project_root,
-        capture_output=True,
-        text=True,
-        env=env,
-    )
+    try:
+        result = subprocess.run(
+            cmd,
+            cwd=project_root,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=MPI_CHECK_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise AssertionError(f"MPI solver check '{case_name}' did not finish within {MPI_CHECK_TIMEOUT} s; "
+                             "the ranks may be waiting in different collectives.") from error
     if result.returncode != 0:
         output = "\n".join([result.stdout, result.stderr]).strip()
         raise AssertionError(f"MPI solver check '{case_name}' failed:\n{output}")
@@ -450,6 +549,18 @@ def test_mpi_step_solver_stokes_mixed_lu():
 def test_mpi_step_solver_linear_elastic_gmres_linesearch():
     """Distributed GMRES/ASM solves should work with the line-search path enabled."""
     _run_mpi_subprocess("linear-elastic-step-gmres-linesearch")
+
+
+@pytest.mark.mpi
+def test_mpi_exact_line_search_with_a_prescribed_increment():
+    """The exact search of Newton and l-BFGS agrees across ranks and with Newton's backtracking solution."""
+    _run_mpi_subprocess("exact-line-search-prescribed-increment")
+
+
+@pytest.mark.mpi
+def test_mpi_exact_line_search_with_dirichlet_rows_on_one_rank():
+    """The exact search completes and agrees across ranks when only some ranks own Dirichlet rows."""
+    _run_mpi_subprocess("exact-line-search-dirichlet-rows-on-one-rank")
 
 
 @pytest.mark.mpi

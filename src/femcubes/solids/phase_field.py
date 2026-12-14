@@ -4,7 +4,7 @@ from ufl import div, inner, dot, dx, TrialFunction, max_value
 from dolfinx import fem
 
 from femcubes.core.base_model import BaseModel
-from femcubes.core.utils.maths_utils import nabla_s, macPlus, macMinus
+from femcubes.core.utils.maths_utils import crack_density_constant, nabla_s, macPlus, macMinus
 from femcubes.core.mesh.mesh import Mesh
 from femcubes.core.params_template import ParamsTemplate
 from ufl import derivative, grad, conditional, le, lt
@@ -41,9 +41,19 @@ class PhaseField(BaseModel):
     :func:`~femcubes.core.utils.maths_utils.ft_to_Gc`). ``HO-AT2`` uses the
     fourth-order crack density of :cite:t:`Borden2014`, which adds a
     second-gradient term, and ``HO-AT1`` applies the same gradient terms to
-    the ``AT1`` density. The second gradient is evaluated through an
+    the ``AT1`` density, normalised as in :cite:t:`Greco2025` so that a crack
+    still costs :math:`G_c` per unit area (see
+    :func:`~femcubes.core.utils.maths_utils.crack_density_constant`). The
+    second gradient is evaluated through an
     auxiliary gradient field, tied to :math:`\nabla\phi` by a penalty, so
-    that continuous Lagrange elements can be used. With the cohesive solids,
+    that continuous Lagrange elements can be used. The penalty must be stiff
+    compared with the gradient terms: a weak tie leaves the auxiliary field
+    free to depart from :math:`\nabla\phi`, which lowers the energy of a
+    crack (to about :math:`0.6\,G_c` per unit area for a penalty as large as
+    the gradient terms) and leaves a kink in :math:`\phi` at a localized
+    crack. With a stiff penalty, the gradient of a linear :math:`\phi` cannot
+    match the continuous auxiliary field, so the HO variants require a
+    phase field of order 2 or more. With the cohesive solids,
     the driving force is their strength potential, and the phase field
     degrades the strength of the material rather than its stiffness
     :cite:p:`Hageman2026b`.
@@ -79,6 +89,8 @@ class PhaseField(BaseModel):
       :math:`\hat\lambda` (CG of order ``Field_Orders["phasefield"] - 1``,
       so the order must be at least 2, solved in the same step) and its
       committed value; only for ``Irreversible_Method="AL"`` (default).
+      :doc:`no_phase_field` holds :math:`\hat\lambda` at zero where it
+      holds :math:`\phi`, as the multiplier is undetermined there.
     * ``Gc_eff``: corrected toughness, DG0; only with ``Gc_Mesh_Correction``.
     * ``CDF_field`` (default ``ElasticEnergy``): read only, the driving force
       :math:`\Psi_\mathrm{CDF}` written by a solid model; with the
@@ -112,7 +124,7 @@ class PhaseField(BaseModel):
     :math:`\Psi = \Psi_\mathrm{CDF}` otherwise; with
     ``Negative_Time_Damage=False`` (default) :math:`\Psi = 0` while
     :math:`t+\Delta t\le10^{-9}`. For ``HO-AT1`` and ``HO-AT2``, with
-    :math:`c_w = 3/(8\ell)` and :math:`1/(2\ell)` respectively and test
+    :math:`c_w = 1/(2.5655\,\ell)` and :math:`1/(2\ell)` respectively and test
     function :math:`\delta\mathbf q`, the first integral is replaced by
 
     .. math::
@@ -121,17 +133,21 @@ class PhaseField(BaseModel):
         \delta\phi\ (\text{HO-AT1}) \text{ or } 2\phi\,\delta\phi\ (\text{HO-AT2})
         + \ell^2\,\delta\mathbf q\cdot\mathbf q
         + \tfrac{\ell^4}{8}\nabla\delta\mathbf q:\nabla\mathbf q
-        + \ell^2(\delta\mathbf q-\nabla\delta\phi)\cdot(\mathbf q-\nabla\phi)\Bigr]\mathrm{d}x
+        + c_q\,\ell^2(\delta\mathbf q-\nabla\delta\phi)\cdot(\mathbf q-\nabla\phi)\Bigr]\mathrm{d}x
 
     where the last term is the penalty that ties :math:`\mathbf q` to
-    :math:`\nabla\phi`. The irreversibility term is
+    :math:`\nabla\phi`, with :math:`c_q` = ``Gradient_Penalty_Factor``
+    (default 100). The energy of a crack is then within 1 % of :math:`G_c`
+    per unit area, and tends to :math:`G_c` as :math:`c_q` grows. The
+    irreversibility term is
 
     * ``"Hist"``: :math:`R_\mathrm{irr} = 0`; :math:`\mathcal H` is updated
       outside the weak form.
     * ``"AL"``: with :math:`A = \hat\lambda + c_\mathrm{AS}(\phi - \tilde\phi_n)`,
       :math:`\tilde\phi_n = \min(\phi_n,1)` set to 0 where
       :math:`\phi_n<0.1`, and :math:`c_\mathrm{AS}` =
-      ``Irreversibility_Active_Set_Parameter``,
+      ``Irreversibility_Active_Set_Parameter`` (it sets how the active set is
+      found, not the solution),
 
       .. math::
 
@@ -155,11 +171,17 @@ class PhaseField(BaseModel):
           1/\mathrm{TOL}^2 - 1 & \text{AT2, HO-AT2},
           \end{cases}
 
-      with :math:`\mathrm{TOL}` = ``Irreversibility_Tolerance`` unless
+      (the AT1 value of :cite:t:`Gerasimov2019` is also used for
+      ``HO-AT1``, for which it is an estimate), with
+      :math:`\mathrm{TOL}` = ``Irreversibility_Tolerance`` unless
       ``Irreversibility_Penalty_Factor`` sets :math:`c_\mathrm{pen}`.
 
     The Jacobian is consistent at fixed :math:`\Psi` (the active sets of the
-    AL and penalty terms are differentiated piecewise).
+    AL and penalty terms are differentiated piecewise). Every term, residual
+    and tangent alike, is integrated with the mesh's one quadrature rule
+    (``Quadrature_Degree``), at the points where the quadrature field
+    :math:`\Psi` is given, so the active sets of residual and tangent are
+    evaluated at the same points.
 
     .. rubric:: Outside the weak form
 
@@ -182,8 +204,10 @@ class PhaseField(BaseModel):
     * Global measures: ``Crack_Length`` :math:`=\int_\Omega\gamma(\phi)\,\mathrm dx`
       with :math:`\gamma = \frac{3}{8\ell}(\phi + \ell^2|\nabla\phi|^2)` (AT1),
       :math:`\frac{1}{2\ell}(\phi^2 + \ell^2|\nabla\phi|^2)` (AT2), and
-      :math:`\frac{\ell^2}{2}|\mathbf q|^2 + \frac{\ell^4}{16}|\nabla\mathbf q|^2`
-      in place of :math:`\ell^2|\nabla\phi|^2` for the HO variants;
+      :math:`\frac{\ell^2}{2}|\mathbf q|^2 + \frac{\ell^4}{16}|\nabla\mathbf q|^2
+      + \frac{c_q\ell^2}{2}|\mathbf q-\nabla\phi|^2`
+      in place of :math:`\ell^2|\nabla\phi|^2` for the HO variants (the
+      penalty is part of the crack energy that the phase field minimizes);
       ``Crack_Length_Change`` is :math:`|L - L_n|`.
     * No Dirichlet conditions (see :doc:`no_phase_field`).
 
@@ -211,6 +235,7 @@ class PhaseField(BaseModel):
                     "CDF_field": "ElasticEnergy",     # OPTIONAL (default "ElasticEnergy"): driving force field
                     "Irreversible_Method": "AL",      # OPTIONAL (default "AL"): "AL", "Hist" (AT2, HO-AT2 only) or "Penalty"
                     "Irreversibility_Active_Set_Parameter": 1.0,  # OPTIONAL (default 1.0), AL only: c_AS > 0 (-)
+                    # "Gradient_Penalty_Factor": 100.0,           # OPTIONAL (default 100), HO-AT1/HO-AT2 only: c_q > 0 (-)
                     # "Irreversibility_Tolerance": 1.0e-2,        # OPTIONAL (default 1e-2), Penalty only: 0 < TOL < 1 (-)
                     # "Irreversibility_Smoothing": 1.0e-3,        # OPTIONAL (default min(1e-3, 0.1 TOL)), Penalty only: 0 < s <= TOL (-)
                     # "Irreversibility_Penalty_Factor": 1.0e4,    # OPTIONAL (default from TOL), Penalty only: c_pen > 0 (-)
@@ -254,6 +279,7 @@ class PhaseField(BaseModel):
                 "keep the phase field non-negative. Use 'AL' or 'Penalty'."
             )
         self.Higher_Order = self.PF_Version in ("HO-AT1", "HO-AT2")
+        self.gradient_penalty_factor = self._configure_gradient_penalty(params)
         self.irreversibility_active_set_parameter = None
         self.irreversibility_tolerance = None
         self.irreversibility_smoothing = None
@@ -288,7 +314,7 @@ class PhaseField(BaseModel):
         self.CDF_Name = self.params.Models[self.name].get("CDF_field", "ElasticEnergy")
         
         # material parameters
-        self.damage_zero = self.params.Models[self.name].get("Negative_Time_Damage", False)
+        self.negative_time_damage = self.params.Models[self.name].get("Negative_Time_Damage", False)
         self.ell = self.params.Materials[self.material]["ell"]
         self.Gc = self._get_fracture_toughness()
         self.damping = self.params.Materials[self.material].get("pf_damping", 0.0)
@@ -331,7 +357,7 @@ class PhaseField(BaseModel):
             Psi_Elastic = self.mesh.Get_Field("phasefield_Hist")
         else:
             Psi_Elastic = self.mesh.Get_Field(self.CDF_Name)
-        if not self.damage_zero:
+        if not self.negative_time_damage:
             # Keep activation symbolic so cached forms follow physics' time constants.
             Psi_Elastic = conditional(le(time_constant + dt_constant, 1.0e-9), 0.0, Psi_Elastic)
 
@@ -347,14 +373,10 @@ class PhaseField(BaseModel):
 
         ## enforce gradient-auxiliary constraint for higher-order formulations
         if self.Higher_Order:
-            if self.PF_Version == "HO-AT1":
-                pre_fac = 3.0 / (8.0 * self.ell)
-            else: # HO-AT2
-                pre_fac = 1.0 / (2.0 * self.ell)
-
-            # Symmetric penalty on q - grad(phi).
-            F += Gc * pre_fac * self.ell**2 * inner(GradPhi_t - grad(phi_t), GradPhi - grad(phi)) * dx
-            K += Gc * pre_fac * self.ell**2 * inner(GradPhi_t - grad(phi_t), GradPhi_tr - grad(phi_tr)) * dx
+            # Symmetric penalty on q - grad(phi), the derivative of _gradient_penalty_density.
+            penalty = self._gradient_penalty_coefficient()
+            F += Gc * penalty * inner(GradPhi_t - grad(phi_t), GradPhi - grad(phi)) * dx
+            K += Gc * penalty * inner(GradPhi_t - grad(phi_t), GradPhi_tr - grad(phi_tr)) * dx
         
         # Crack driving force term
         F += -2.0*(1-self.kappa)*phi_t*(1-phi)*Psi_Elastic*dx
@@ -406,7 +428,7 @@ class PhaseField(BaseModel):
             self._update_gc_mesh_correction(time, dt)
         if self.Irreversible_Method != "Hist":
             return False
-        if time + dt > 1.0e-9 or self.damage_zero:
+        if time + dt > 1.0e-9 or self.negative_time_damage:
             history = max_value(
                 self.mesh.Get_Field(self.CDF_Name),
                 self.mesh.Get_Field("phasefield_HistOld"),
@@ -432,6 +454,8 @@ class PhaseField(BaseModel):
             qOld = self.mesh.Get_Field("phasefield_gradOld")
             gamma, _, _ = GetCrackDensity(self.ell, phasefield, dp=q, model=self.PF_Version)
             gamma_old, _, _ = GetCrackDensity(self.ell, Oldphasefield, dp=qOld, model=self.PF_Version)
+            gamma += self._gradient_penalty_density(phasefield, q)
+            gamma_old += self._gradient_penalty_density(Oldphasefield, qOld)
         else:
             gamma, _, _ = GetCrackDensity(self.ell, phasefield, model=self.PF_Version)
             gamma_old, _, _ = GetCrackDensity(self.ell, Oldphasefield, model=self.PF_Version)
@@ -612,6 +636,30 @@ class PhaseField(BaseModel):
         dofs = space.dofmap.list[:n_cells]
         return source.x.array[dofs].max(axis=1)
 
+    def _gradient_penalty_coefficient(self) -> float:
+        """PRIVATE: c_w c_q ell^2, the coefficient of the penalty on q - grad(phi) (HO variants)."""
+        c_w = 1.0 / (crack_density_constant(self.PF_Version) * self.ell)
+        return c_w * self.gradient_penalty_factor * self.ell**2
+
+    def _gradient_penalty_density(self, phi, q):
+        """PRIVATE: penalty energy density c_w c_q ell^2 / 2 |q - grad(phi)|^2, part of the crack density (HO variants)."""
+        return 0.5 * self._gradient_penalty_coefficient() * inner(q - grad(phi), q - grad(phi))
+
+    def _configure_gradient_penalty(self, params) -> float | None:
+        """PRIVATE: Validate the phase-field order and return the penalty factor of the HO variants (None otherwise)."""
+        model_settings = self.params.Models[self.name]
+        if not self.Higher_Order:
+            if "Gradient_Penalty_Factor" in model_settings:
+                raise ValueError(f"Gradient_Penalty_Factor only applies to HO-AT1 and HO-AT2, not {self.PF_Version}.")
+            return None
+        if params.Field_Orders["phasefield"] < 2:
+            raise ValueError(
+                f"PF_formulation '{self.PF_Version}' needs a phase field of order 2 or more (Field_Orders['phasefield'] "
+                f"is {params.Field_Orders['phasefield']}): the gradient of a linear phase field cannot match the "
+                "continuous auxiliary gradient field that the penalty ties it to."
+            )
+        return self._positive_finite_setting("Gradient_Penalty_Factor", model_settings.get("Gradient_Penalty_Factor", 100.0))
+
     def _configure_augmented_lagrangian(self) -> None:
         """PRIVATE: Validate and store the normalized active-set parameter."""
         model_settings = self.params.Models[self.name]
@@ -721,7 +769,7 @@ def GetCrackDensity(ell, p, dp=None, model="AT2", p_t=None, p_tr=None, dp_t=None
             K = pre_fac * (2.0 * p_t * p_tr + 2.0 * ell**2 * inner(grad(p_t), grad(p_tr)))
 
     elif model == "HO-AT1":
-        pre_fac = 3 / (8.0 * ell)
+        pre_fac = 1.0 / (crack_density_constant("HO-AT1") * ell)  # normalised to G_c per crack (Greco2025)
         Gamma = pre_fac * (p + ell**2 / 2 * inner(dp, dp) + ell**4 / 16 * inner(grad(dp), grad(dp)))
         if Include_FK:
             F = pre_fac * p_t

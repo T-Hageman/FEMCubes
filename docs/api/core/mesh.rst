@@ -127,6 +127,96 @@ Two related access patterns are important:
   returns the global number of registered solution DOFs.  Live refinement
   plots display this below the mesh epoch and global cell count.
 
+Quadrature
+~~~~~~~~~~
+
+All integration on a mesh uses one quadrature rule: the default Basix rule
+of degree ``params.Quadrature_Degree`` (default 4, :attr:`Mesh.quadrature_degree
+<femcubes.core.mesh._mesh_base._MeshBase.quadrature_degree>`).  The measures
+the mesh hands out (:meth:`Mesh.Get_Domain_Integrator
+<femcubes.core.mesh._mesh_dofs._MeshDOFs.Get_Domain_Integrator>`, the boundary
+and interior-facet integrators, :meth:`Mesh.Interface_Integral
+<femcubes.core.mesh._mesh_dofs._MeshDOFs.Interface_Integral>`) carry this
+degree, facet measures with the facet rule of the same degree, and quadrature
+fields hold their values at the points of the same rule.  Every term of every
+weak form, with or without quadrature fields, and each residual and its
+tangent, are therefore integrated at the same points.  The degree applies to
+all integration, not only to the quadrature fields: 4 integrates products of
+two quadratic functions (e.g. P2 mass terms) exactly on straight simplices.
+On triangles the rules of degree 3 and 4 both have 6 points; on tetrahedra
+degree 4 has 14 points, degree 3 five (one with a negative weight).
+
+Models integrate only with these measures.  For a measure they do not cover
+(on a submesh, or over facets given as subdomain data),
+:meth:`Mesh.Get_Measure <femcubes.core.mesh._mesh_base._MeshBase.Get_Measure>`
+returns one with the mesh's rule.  Calling a UFL measure with ``metadata=``,
+``degree=`` or ``scheme=`` replaces its whole metadata, so a term that needs
+another Basix scheme of the same degree (e.g. positive weights) declares both,
+``dx(degree=mesh.quadrature_degree, scheme="Gauss-Jacobi")``.
+:meth:`Mesh.Compile_Form <femcubes.core.mesh._mesh_dofs._MeshDOFs.Compile_Form>`,
+which compiles the forms of every step, raises ``ValueError`` for any cell or
+facet integral without the mesh's degree, and for quadrature fields in
+integrals of another rule.
+
+Lumped (nodal) terms are the deliberate exception: models add them in
+``Add_KF``, residual and tangent alike, as nodal values times the weights of
+`Lumped Operators`_, which are exact integrals of the basis functions.
+
+Bubble-enriched fields
+~~~~~~~~~~~~~~~~~~~~~~
+
+Besides ``"CG"`` and ``"DG"``, fields can use the family ``"CG_Bubble"``
+(order 2 only, triangles and tetrahedra): the quadratic Lagrange space
+enriched with the bubble of every cell (the product of its barycentric
+coordinates, cubic on triangles, quartic on tetrahedra) and, on tetrahedra,
+the bubbles of the four faces (products of the three barycentric coordinates
+of a face, cubic).  It is the displacement (velocity) space of the conforming
+Crouzeix-Raviart element (M. Crouzeix and P.-A. Raviart, RAIRO R3, 1973,
+pp. 51 and 55-56; D. Boffi, F. Brezzi and M. Fortin, Mixed Finite Element
+Methods and Applications, 2013, Examples 8.6.1 and 8.7.2), inf-sup stable
+together with a discontinuous linear field (``"DG"`` of order 1) on any
+shape-regular mesh, which plain quadratic Lagrange is not (in 3-D not at
+all, P2-P0 being unstable on tetrahedra)::
+
+    mesh.Add_Vector_Field("u", "Displacement [m]", "CG_Bubble", 2, dim)
+    mesh.Add_Field("p", "Pressure [Pa]", "DG", 1)
+
+Its DOFs are those of the Bernstein element of degree 2 on vertices and
+edges, and the value at the centroid of every face (tetrahedra) and cell, so
+the trace on a facet depends only on the DOFs of that facet: the field is
+continuous, and Dirichlet conditions constrain the facet DOFs and leave the
+cell bubbles free.  The basis functions are the dual basis of these DOFs, so
+inside a cell the vertex, edge and face functions also contain multiples of
+the bubbles.  Output (``Prepare_Field_For_Output``) interpolates the field at
+the nodes of DG of order 2, where every bubble vanishes: it holds the field's
+values at the vertices and edge midpoints.
+
+*Integration.*  The one rule of the mesh applies.  For a displacement in this
+space, on affine triangles a rule of degree 4 integrates the elastic stiffness
+(strains of degree 2) and products of the divergence (degree 2) with linear
+fields exactly; the mass matrix needs degree 6.  Integrated with degree 4, the
+mass matrix of one triangle is singular along one combination of its bubble
+and quadratic functions (per component); a stiffness term controls that
+direction.  On affine tetrahedra degree 4 integrates the divergence against
+linear fields exactly (degree 3 plus 1), while the stiffness needs degree 6 and
+the mass degree 8; with degree 4 the stiffness of one tetrahedron has no
+zero-energy mode beyond the rigid motions, and its mass is singular along one
+combination of its functions (per component), as on triangles.  ``Quadrature_Degree = 6``
+integrates the stiffness exactly in 3-D and the mass exactly in 2-D.
+
+*Adaptive refinement* interpolates the field into the children of split
+cells (see `Supported meshes and field transfer`_): the quadratic part is
+reproduced exactly, the bubbles of a parent are not in the space of its
+children and are interpolated.
+
+*Models.*  The displacement-based models of the core register ``u`` (with
+its velocity, acceleration and committed values) in this space when the
+parameters set ``Field_Families = {"u": "CG_Bubble"}`` (see "Field Families"
+in :doc:`params`).  A model that lets the user choose the family of a field
+reads it with :meth:`Mesh.Get_Field_Family
+<femcubes.core.mesh._mesh_dofs._MeshDOFs.Get_Field_Family>`, giving the
+families its weak form supports, so all models registering the field agree.
+
 Fields on Subdomains
 ~~~~~~~~~~~~~~~~~~~~
 
@@ -414,14 +504,20 @@ A successful remesh preserves every registered field and named mesh group:
 
 * mixed solution values are synchronized into their registered standalone
   fields before the transaction starts;
-* CG and DG functions are recreated with the same family, degree, and value
-  shape; unchanged cells retain their coefficients directly, while children
-  of split cells use DOLFINx evaluation in their known parent cells followed
-  by the destination element's interpolation operator;
+* CG, DG and CG_Bubble functions are recreated with the same family, degree,
+  and value shape; unchanged cells retain their coefficients directly, while
+  children of split cells use DOLFINx evaluation in their known parent cells
+  followed by the destination element's interpolation operator.  This is
+  exact for CG and DG fields; for CG_Bubble fields only for their quadratic
+  part, since the enriched spaces of a cell and of its children are not
+  nested (the parent's bubbles are interpolated, continuously across all
+  children);
 * quadrature samples are copied directly on unchanged cells. For split
   children, source samples are reconstructed cell-locally into the largest
   stable complete DG polynomial space supported by their integration points,
-  then evaluated at the new quadrature points;
+  then evaluated at the new quadrature points (and clipped to the field's
+  admissible range, if it declares one, see
+  `Admissible range of quadrature fields`_);
 * cell and facet tags, together with their stable domain and boundary names,
   are transferred and checked by global geometric measure; and
 * test functions, trial functions, mixed spaces, and mesh-owned caches are
@@ -469,6 +565,41 @@ two facets on one interface (a sharp corner) is rejected.  Quadrature
 interface fields are not supported.  Global fields are not transferred and
 keep their value.  A restricted indicator field only marks cells of its
 own subdomain; interface and global fields cannot be indicators.
+
+Admissible range of quadrature fields
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The polynomial reconstruction of a steep quadrature field over- and
+undershoots at the child points: an accumulated plastic strain that is zero
+at some points of a parent cell and large at others can become negative,
+and a factor in (0, 1] can leave that interval.  A model declares the range
+in which its field is defined when it registers the field,
+``Add_Quadrature_Field(..., lower_bound=..., upper_bound=...)`` (either or
+both; a closed interval).  After the reconstruction is evaluated at the
+points of the children of a split cell, every component of those values is
+clipped to the declared range.  For a quantity in an open interval, the
+model declares the smallest (or largest) value it accepts; clipping a
+factor in (0, 1] to exactly 0 would itself be inadmissible.  Registrations
+of the same field by several models combine their limits; a limit declared
+twice must have the same value.
+
+The default is no range: a field registered without limits is transferred
+exactly as described above, and no core model declares a range.  Only the
+values that refinement computes are clipped, which are those of the
+children of split cells (including cells split by conformity closure, and
+ghost children, clipped as on their owner).  Unchanged cells, a no-op
+refinement, the redistribution after repartitioning and the restriction of
+subdomain fields copy values exactly; for a field on a subdomain only the
+children of its support are clipped.  Each event of repeated refinement
+(``max_levels_per_step``) clips its own children, so the values stay in the
+range throughout.  The clipping removes values outside the range only:
+overshoots that stay inside it are kept.  It acts on each component
+separately and therefore does not preserve relations between components.
+When values were clipped, the transfer prints their number and the largest
+change, and ``FieldTransferDiagnostic.global_clipped_values`` holds the
+number (``None`` for fields without a range).  Nodal (CG/DG) fields need no
+range: their children are interpolated in the parent's own polynomial
+space, so the transferred function is the parent's (to round-off).
 
 MPI partitioning
 ~~~~~~~~~~~~~~~~
@@ -701,6 +832,21 @@ field does not need to be in ``Plot_Fields``. Cell-wise fields are averaged
 to the points before the isosurface is computed. The entries are ignored
 on 1-D and 2-D meshes.
 
+``Plot_Interval`` (default 1) updates the field and isosurface windows, and
+the frames of their movies, at every ``Plot_Interval``-th time step and after
+the last step; the measure plots still receive every step. With mesh
+refinement, the mesh window (``replot_on_refinement``) and its movie
+(``save_remesh_animations``) then follow the same steps: refinements in the
+other steps do not redraw the mesh, and the next plotted step shows the mesh
+as it is then. As rank 0 gathers and renders every plotted field while the
+other ranks wait, plotting can take a large part of a 3-D run: in a run with
+about 80 000 tetrahedra on 46 ranks, five windows updated at every step took
+44 % of the run time.
+
+.. code-block:: python
+
+    Plot_Interval = 10    # plot every 10th time step and the last one
+
 Lumped Operators
 ----------------
 
@@ -714,6 +860,14 @@ These helpers return owned local DOF slices and values, which makes them
 convenient for MPI-aware lumped updates.  Vector fields are returned in
 the same flattened component-DOF order used by the underlying PETSc
 vectors.
+
+The weights are the row sums :math:`W_i = \int N_i\,\mathrm{d}x` (with the
+radius on axisymmetric meshes), integrated with the estimated degree of
+:math:`N_i` (:math:`N_i r`), which is exact on straight cells for every
+``Quadrature_Degree``; interface weights are facet sizes divided by the
+number of facet nodes of a Bernstein basis.  A lumped term evaluates its
+integrand at the nodes and adds residual and tangent with the same weights,
+so it is not integrated with the mesh's quadrature rule (see `Quadrature`_).
 
 Mesh Generators
 ---------------

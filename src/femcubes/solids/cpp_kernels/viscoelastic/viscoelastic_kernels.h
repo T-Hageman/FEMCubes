@@ -24,7 +24,6 @@ namespace viscoelastic {
 
 static constexpr int    MANDEL_DIM = 6;
 static constexpr double DE_MIN     = 1.0e-2;   // damage below this → pure elastic
-static constexpr double LAMBDA_MIN = 1.0e-20;  // floor on plastic multiplier
 
 using Vec6 = Eigen::Matrix<double, 6, 1>;
 using Mat6 = Eigen::Matrix<double, 6, 6>;

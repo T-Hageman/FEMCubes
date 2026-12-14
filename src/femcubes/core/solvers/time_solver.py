@@ -7,7 +7,9 @@ import numpy as np
 from femcubes.core.physics.physics import Physics
 from femcubes.core.params_template import ParamsTemplate
 from femcubes.core.mesh.mesh import Mesh
+from femcubes.core.mesh._mesh_dofs import _STANDARD_FIELD_FAMILIES
 from femcubes.core.mesh.refinement.config import normalize_refinement_config
+from femcubes.core.mesh.refinement.manager import refresh_mesh_plot
 from femcubes.core.solvers.step_solver import StepSolver
 from mpi4py import MPI as _MPI
 from femcubes.core.utils.mpi_utils import mprint, comm as _mpi_comm
@@ -23,7 +25,10 @@ class TimeSolver(StepSolver):
     ----------
     params : ParamsTemplate
         Must define ``start_time``, ``end_time``, ``dt``, and optionally
-        ``TimeStepControl``, ``MeshRefinement``, and ``JIT_WARMUP``.
+        ``TimeStepControl``, ``MeshRefinement``, ``JIT_WARMUP`` and
+        ``Plot_Interval`` (default 1: the field plots, and the mesh plot after
+        refinements, are updated every ``Plot_Interval``-th step and after the
+        last step; the measure plots every step).
     physics : Physics
         Assembled physics object (models already initialised).
 
@@ -69,6 +74,11 @@ class TimeSolver(StepSolver):
         self.refinement_event_count = int(
             getattr(physics.mesh, "remesh_epoch", 0)
         )
+        # Field plots (and the mesh plot after refinements) every Plot_Interval-th step and at the end
+        self.plot_interval = getattr(params, "Plot_Interval", 1)
+        if isinstance(self.plot_interval, bool) or not isinstance(self.plot_interval, int) or self.plot_interval < 1:
+            raise ValueError(f"Plot_Interval must be a positive integer, not {self.plot_interval!r}.")
+        self._mesh_plot_epoch = self.refinement_event_count
         self.last_retry_reason = "accept"
         
         # JIT warmup option
@@ -113,6 +123,7 @@ class TimeSolver(StepSolver):
         while self.t < self.params.end_time:
             self.Update_TimeIncrements()
             mprint(f"Step {Step}, time: {self.t:.4e} s, dt: {self.params.dt:.4e} s")
+            self._set_plots_due(self._plots_due_for_step(Step + 1, before_step=True))
             
             # Solve for current Step
             tsc = getattr(self.params, "TimeStepControl", {"Type": "None"})
@@ -196,11 +207,50 @@ class TimeSolver(StepSolver):
             
             # Outputs
             with self._runtime_profiler.measure("plotting"):
-                self.physics.mesh.Plot_Fields()
+                if self._plots_due_for_step(Step, before_step=False):
+                    self.physics.mesh.Plot_Fields()
+                    self._refresh_stale_mesh_plot()
                 self.physics.mesh.Plot_Measures()
             with self._runtime_profiler.measure("output"):
                 self.physics.mesh.Write_Outputs(Step, self.t)
         
+    # ------------------------------------------------------------------
+    # Internal Helpers: Plot Interval
+    # ------------------------------------------------------------------
+
+    def _plots_due_for_step(self, step_number: int, before_step: bool) -> bool:
+        """PRIVATE: Whether step ``step_number`` (counted from 1) is plotted.
+
+        Every ``Plot_Interval``-th step is plotted, and the step that reaches ``end_time``. Before the step
+        this is judged from its current increment, which a retry may still shorten; after it, from the time
+        reached.
+        """
+        if step_number % self.plot_interval == 0:
+            return True
+        if before_step:
+            return bool(self.t + self.params.dt >= self.params.end_time - 1.0e-9 * self.params.dt)
+        return bool(self.t >= self.params.end_time)
+
+    def _set_plots_due(self, due: bool) -> None:
+        """PRIVATE: Tell the mesh whether the current step is plotted (refinements then redraw the mesh)."""
+        set_due = getattr(self.physics.mesh, "Set_Plots_Due", None)
+        if set_due is not None:
+            set_due(due)
+            if due:
+                self._mesh_plot_epoch_at_due_start = int(getattr(self.physics.mesh, "remesh_epoch", 0))
+
+    def _refresh_stale_mesh_plot(self) -> None:
+        """PRIVATE: Redraw the mesh plot at a plotted step if refinements in skipped steps left it behind."""
+        epoch = int(getattr(self.physics.mesh, "remesh_epoch", 0))
+        if self.plot_interval == 1 or not self.refinement_config.enabled or epoch == self._mesh_plot_epoch:
+            self._mesh_plot_epoch = epoch
+            return
+        # Refinements in this (plotted) step drew the mesh themselves; only older ones need a redraw.
+        refined_in_this_step = epoch != getattr(self, "_mesh_plot_epoch_at_due_start", epoch)
+        if not refined_in_this_step:
+            refresh_mesh_plot(self.physics.mesh, self.refinement_config)
+        self._mesh_plot_epoch = epoch
+
     def Update_Measures(self) -> None:
         """Update global measures through the assembled physics object."""
         self.physics.Update_Global_Measures()
@@ -221,7 +271,9 @@ class TimeSolver(StepSolver):
             step whose measure exceeds ``Target_Change`` is repeated with
             ``dt`` divided by ``dt_cut_factor`` (default 2, down to
             ``dt_min``); otherwise ``dt`` grows by ``dt_grow_factor``
-            (default 1.2) per step up to the scheduled maximum.
+            (default 1.2) per step up to the scheduled maximum. An optional
+            second measure applies to steps longer than ``Large_Step_dt``
+            only (see :meth:`Check_Step_Validity`).
 
         With every policy, a step that would pass ``end_time`` is shortened
         to end there.
@@ -293,6 +345,15 @@ class TimeSolver(StepSolver):
     def Check_Step_Validity(self) -> bool:
         """Check whether the current step should be accepted or retried.
 
+        With the policy ``"Measure"``, a converged step is invalid if the
+        global measure ``Measure`` exceeds ``Target_Change``, or, when the
+        optional keys ``Large_Step_Measure``, ``Large_Step_Target_Change``
+        and ``Large_Step_dt`` are given (all three or none), if
+        ``dt > Large_Step_dt`` and ``Large_Step_Measure`` exceeds
+        ``Large_Step_Target_Change``. An invalid step is repeated with
+        ``dt / dt_cut_factor`` (not below ``dt_min``); a step within 5 % of
+        ``dt_min`` is always accepted.
+
         Returns
         -------
         bool
@@ -305,25 +366,37 @@ class TimeSolver(StepSolver):
             tsc = {"Type": "None"}
         
         if tsc["Type"] == "Measure":
-            measure_name = tsc["Measure"]
-            target_change = tsc["Target_Change"]
-            if measure_name not in self.params.Global_Measures:
-                raise ValueError(f"TimeStepControl Measure {measure_name!r} is not a global measure of the models; "
-                                 f"available: {sorted(self.params.Global_Measures)}.")
+            measures = self.params.Global_Measures
+            criteria = [(tsc["Measure"], tsc["Target_Change"])]
+            large_step_keys = ("Large_Step_Measure", "Large_Step_Target_Change", "Large_Step_dt")
+            large_step = sum(key in tsc for key in large_step_keys)
+            if large_step not in (0, 3):
+                raise ValueError(f"TimeStepControl needs all of {', '.join(large_step_keys)} or none of them.")
+            if large_step:
+                if not tsc["Large_Step_dt"] > 0.0:
+                    raise ValueError("TimeStepControl Large_Step_dt must be positive.")
+                criteria.append((tsc["Large_Step_Measure"], tsc["Large_Step_Target_Change"]))
+            for measure_name, _ in criteria:
+                if measure_name not in measures:
+                    raise ValueError(f"TimeStepControl Measure {measure_name!r} is not a global measure of the models; "
+                                     f"available: {sorted(measures)}.")
             if self.params.dt <= 1.05*tsc.get("dt_min", 1.0e-8):
                 mprint(f"  Time step {self.params.dt:.4e} s is at or below minimum. Accepting step to avoid excessively small time steps.")
                 return True  # Already at minimum time step
-            measure_value = self.params.Global_Measures[measure_name]
-            if measure_value > target_change:
+            if large_step and self.params.dt <= tsc["Large_Step_dt"]:
+                criteria = criteria[:1]     # the second criterion applies to steps longer than Large_Step_dt only
+            exceeded = [(name, target) for name, target in criteria if measures[name] > target]
+            if exceeded:
                 dt_cut_factor = tsc.get("dt_cut_factor", 2.0)
                 if not dt_cut_factor > 1.0:
                     raise ValueError("TimeStepControl dt_cut_factor must be larger than 1.")
                 self.params.dt = max(self.params.dt / dt_cut_factor, tsc.get("dt_min", 1.0e-8))
-                mprint(f"  Step invalid due to {measure_name} = {measure_value:.4e} exceeding target {target_change:.4e}")
+                for measure_name, target_change in exceeded:
+                    mprint(f"  Step invalid due to {measure_name} = {measures[measure_name]:.4e} exceeding target {target_change:.4e}")
                 mprint(f"  Reducing time step to {self.params.dt:.4e} s")
                 return False
-            else:
-                mprint(f"  Step valid with {measure_name} = {measure_value:.4e} within target {target_change:.4e}")
+            for measure_name, target_change in criteria:
+                mprint(f"  Step valid with {measure_name} = {measures[measure_name]:.4e} within target {target_change:.4e}")
         
         return True
 
@@ -491,7 +564,7 @@ class TimeSolver(StepSolver):
             "diagnostics": "diagnostics_seconds",
         }
         initial_diagnostics = getattr(result, "initial_transfer_diagnostics", {})
-        for group, families in (("CG/DG", {"CG", "DG"}), ("quadrature", {"Quadrature"})):
+        for group, families in (("CG/DG", _STANDARD_FIELD_FAMILIES), ("quadrature", {"Quadrature"})):
             diagnostics = [diagnostic for diagnostic in initial_diagnostics.values() if diagnostic.family in families]
             for phase, attribute in transfer_phases.items():
                 timings[f"{group} {phase}"] = sum(float(getattr(diagnostic, attribute, 0.0)) for diagnostic in diagnostics)

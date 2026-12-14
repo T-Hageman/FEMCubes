@@ -7,7 +7,6 @@ from dolfinx import fem
 
 from femcubes.core.params_template import ParamsTemplate
 from femcubes.core.mesh.mesh import Mesh
-import femcubes.core.mesh._mesh_bc as mesh_bc_module
 from femcubes.core.mesh._mesh_bc import _MeshBC
 
 
@@ -15,6 +14,7 @@ class _MeshBCHarnessBase:
     """Minimal cooperative base for white-box _MeshBC tests."""
 
     axisymmetric = False
+    quadrature_degree = 4
 
     def __init__(self, params):
         self.params = params
@@ -74,16 +74,15 @@ class TestMeshDirichletBCHelpers:
         harness = _MeshBCHarness()
         created = []
 
-        def _fake_measure(name, domain=None, subdomain_data=None):
-            created.append((name, domain, subdomain_data))
+        def _fake_measure(name, mesh=None, subdomain_data=None):
+            created.append((name, mesh, subdomain_data))
             return {
                 "name": name,
-                "domain": domain,
                 "subdomain_data": subdomain_data,
                 "ordinal": len(created),
             }
 
-        monkeypatch.setattr(mesh_bc_module.ufl, "Measure", _fake_measure)
+        monkeypatch.setattr(harness, "Get_Measure", _fake_measure, raising=False)
         monkeypatch.setattr(harness, "_exterior_facet_tags", lambda: harness.facet_tags)
 
         first = harness.get_Boundary_Integrator()

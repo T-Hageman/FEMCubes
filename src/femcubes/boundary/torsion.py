@@ -50,6 +50,16 @@ class AppliedTorsion(BaseModel):
       :math:`= \int_{\Gamma_\mathrm{b}} (x_i f_j - x_j f_i)\,\mathrm{d}s`,
       the torque of the penalty traction
       :math:`f_k = -D(u_k - \bar{u}_k)` on the body about the rotation axis.
+      ``commit`` adds ``<name>_Torque_max``, the torque of largest magnitude
+      so far.
+    * With ``Torque_Cutoff``: once :math:`T/T_\mathrm{max} <`
+      ``Torque_Cutoff``, ``end_time`` is reduced to :math:`t + 51\,\Delta t`,
+      50 steps of the current size after the end of the current step; it is
+      restored if the torque ratio rises above ``Torque_Cutoff`` again. The
+      ratio is signed: a torque that has reversed, as in the elastic rebound
+      after a dynamic failure, stays below the cut-off and does not restore
+      the end time. The check depends only on the torque, not on the size of
+      the time step.
 
     Example model settings
     ----------------------
@@ -65,6 +75,7 @@ class AppliedTorsion(BaseModel):
                     "plane": "xy",            # REQUIRED: rotation plane, "xy", "xz" or "yz"
                     "rate": 1.0e-3,           # REQUIRED: rotation rate (rad/s)
                     "Dummy": 1.0e12,          # REQUIRED: penalty stiffness D (Pa/m)
+                    "Torque_Cutoff": 0.05,    # OPTIONAL (default None, off): end the run once T/T_max drops below this, 0 < value < 1
                     "domain": "domain",       # OPTIONAL (default "domain", the full mesh): domain group the boundary bounds
                 },
             }
@@ -80,6 +91,11 @@ class AppliedTorsion(BaseModel):
         self.plane = self.params.Models[self.name]["plane"]
         self.rate = self.params.Models[self.name]["rate"]
         self.dummy = self.params.Models[self.name]["Dummy"]
+        self.torque_cutoff = self.params.Models[self.name].get("Torque_Cutoff", None)
+        if self.torque_cutoff is not None and not 0.0 < self.torque_cutoff < 1.0:
+            raise ValueError(f"Torque_Cutoff of '{self.name}' must lie between 0 and 1, got {self.torque_cutoff}.")
+        self.torque_max = 0.0
+        self.changed_tmax = False
         
         # Select vector components based on plane
         if self.plane == "xy":
@@ -161,6 +177,25 @@ class AppliedTorsion(BaseModel):
         self.params.Global_Measures[f"{self.name}_Torque"] = comm.allreduce(
             fem.assemble_scalar(self.mesh.Compile_Form(torque * ds)), op=MPI.SUM)
         self.params.Global_Measures[f"{self.name}_Angle"] = self.rate * (self.params.t + self.params.dt)
+
+    def commit(self) -> None:
+        """Record the largest torque and, with ``Torque_Cutoff``, move ``end_time`` once the torque has dropped."""
+        torque = self.params.Global_Measures[f"{self.name}_Torque"]
+        if abs(torque) > abs(self.torque_max):
+            self.torque_max = torque
+        self.params.Global_Measures[f"{self.name}_Torque_max"] = self.torque_max
+
+        if self.torque_cutoff is None:
+            return
+        # Signed ratio: a reversed torque (elastic rebound after failure) counts as dropped
+        torque_ratio = torque/self.torque_max if self.torque_max != 0.0 else 1.0
+        if self.changed_tmax and torque_ratio > self.torque_cutoff:
+            self.params.end_time = self.original_tmax
+            self.changed_tmax = False
+        if torque_ratio < self.torque_cutoff and not self.changed_tmax:
+            self.original_tmax = self.params.end_time
+            self.params.end_time = self.params.t + 51.0*self.params.dt
+            self.changed_tmax = True
 
     def PenaltyForces(self, time, dt, field):
         """Return the two in-plane components of the penalty traction on the body."""

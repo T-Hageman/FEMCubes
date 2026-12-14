@@ -72,7 +72,7 @@ def _parent_quadrature_reference(source, destination, quadrature_degree, parents
     return expected
 
 
-@pytest.mark.parametrize(("dim", "quadrature_degree"), [(2, 3), (3, 3), (3, 5)])
+@pytest.mark.parametrize(("dim", "quadrature_degree"), [(2, 3), (2, 4), (3, 3), (3, 4), (3, 5)])
 def test_selective_transfer_copies_untouched_cells_and_interpolates_closure(
     refinement_rectangle_params, dim, quadrature_degree, monkeypatch,
 ):
@@ -159,7 +159,7 @@ def test_uniform_refinement_reconstructs_multiple_batches(refinement_rectangle_p
                                np.broadcast_to(values, complete.fields["history"].x.array.reshape(-1, 6).shape), atol=1e-12)
 
 
-@pytest.mark.parametrize(("dim", "quadrature_degree"), [(2, 3), (3, 5)])
+@pytest.mark.parametrize(("dim", "quadrature_degree"), [(2, 3), (2, 4), (3, 4), (3, 5)])
 def test_discontinuous_fields_keep_the_parent_trace_at_cell_faces(refinement_rectangle_params, dim, quadrature_degree):
     params = refinement_rectangle_params
     params.dim, params.Lz, params.dx = dim, 1.0, 0.4

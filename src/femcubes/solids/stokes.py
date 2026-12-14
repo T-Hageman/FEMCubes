@@ -1,7 +1,7 @@
 from ufl import div, inner, dot
 
 from femcubes.core.base_model import BaseModel
-from femcubes.core.utils.maths_utils import nabla_s, macPlus, eig, Tensor_To_Mandel_UFL
+from femcubes.core.utils.maths_utils import crack_density_constant, nabla_s, macPlus, eig, Tensor_To_Mandel_UFL
 from femcubes.core.mesh.mesh import Mesh
 from femcubes.core.params_template import ParamsTemplate
 from ufl import tr, conditional, lt, as_tensor, Identity
@@ -96,7 +96,9 @@ class Stokes(BaseModel):
       principal values :math:`s_i` of the undegraded stress (in-plane block
       and :math:`\sigma_{zz}`) and :math:`S = \sum_i\langle s_i\rangle_+^2/f_t^2`,
       :math:`\Psi = \langle\frac{G_c}{4\ell}(S-1)\rangle_+` for AT2/HO-AT2 and
-      :math:`\Psi = \frac{3G_c}{16\ell}S` for AT1/HO-AT1.
+      :math:`\Psi = \frac{G_c}{2c_w\ell}S` for AT1/HO-AT1 (:math:`c_w` from
+      :func:`~femcubes.core.utils.maths_utils.crack_density_constant`:
+      :math:`3G_c/(16\ell)` for AT1).
     * ``commit`` copies ``v``, ``p`` to ``vOld``, ``pOld`` and recomputes
       ``sigma``; ``reset_step`` restores ``v`` and ``p``.
     * No Dirichlet conditions.
@@ -336,8 +338,8 @@ class Stokes(BaseModel):
             E_normalized = (macPlus(eig1)**2 + macPlus(eig2)**2 + macPlus(eig3)**2) / self.f_t**2
             if pf_form in ("AT2", "HO-AT2"):
                 Psi_Elastic = self.Gc/(4.0*self.ell) * (E_normalized - 1.0)
-            else:  # AT1
-                Psi_Elastic = 3.0*self.Gc/(16.0*self.ell) * E_normalized
+            else:  # AT1 types: threshold G_c / (2 c_w ell) at the tensile strength (3 G_c / (16 ell) for AT1)
+                Psi_Elastic = self.Gc/(2.0*crack_density_constant(pf_form)*self.ell) * E_normalized
             Psi_Elastic = macPlus(Psi_Elastic)
         else:
             raise ValueError(f"Unknown CrackDrivingForce type: {self.DrivingForce_Type}")

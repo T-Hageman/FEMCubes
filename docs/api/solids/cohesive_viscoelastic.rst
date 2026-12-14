@@ -10,8 +10,11 @@ kernel of :doc:`cohesive_viscoelastic_kernel`, by one Newton iteration over the 
 multipliers; both models have the same fields, material parameters, weak form, phase-field
 coupling and history handling. This page first describes the reduced update; the model
 settings are in the class documentation below. The reduced update reproduces the kernel to the
-kernel's tolerance and is typically 5-7 times faster in fracture simulations, as the local
-problem is then no longer the dominant cost. The derivation is written out in a technical
+kernel's tolerance. It is compiled C++, as the kernel, and costs about 0.8 µs per integration
+point and call at creeping and cracking points in plane strain, against 12-13 µs for the kernel
+started from its own solution, so that the local problem is no longer the dominant cost: with an
+earlier implementation of the reduced update, about half as fast, fracture simulations ran
+5.6-6.7 times faster than with the kernel. The derivation is written out in a technical
 note, :download:`reduced_return_mapping.tex <../../notes/reduced_return_mapping.tex>` (LaTeX
 source in ``docs/notes``; compile it with ``pdflatex``).
 
@@ -26,13 +29,14 @@ plane strain, plane stress and 3-D). The J2 creep strain is along :math:`\mathbf
 cohesive strain directions of every failure type lie in the plane of :math:`\hat{\mathbf i}`
 and :math:`\mathbf n`:
 
-* split types (``r1``, ``r1_DP``, ``r2_2L``, ``r2_2L_DP``): one multiplier along
+* split types (``r1``, ``r1_DP``, ``r2_voldev``, ``r2_voldev_DP``): one multiplier along
   :math:`\pm\hat{\mathbf i}` and one along :math:`\mathbf n`;
-* single-multiplier types (``r2``, ``r2_DP``): one multiplier along the full pre-cohesive
+* single-multiplier types (``r2_coaxial``, ``r2_coaxial_DP``): one multiplier along the full pre-cohesive
   strain direction in tension and along :math:`\mathbf n` in compression.
 
-``r2_2L_PSD`` (opening along the principal directions) does not lie in this plane; it is
-solved in principal space instead, as described in the class documentation.
+``r2_opening`` (opening along the principal directions) and ``r2_crack_frame`` (cohesive
+strain in the frame of a crack) do not lie in this plane; they are solved in principal space
+and in the frame of the crack instead, as described in the class documentation.
 
 Hence the stress is :math:`a\,\hat{\mathbf i}+b\,\mathbf n` and the cohesive strain
 :math:`\eta_v\hat{\mathbf i}+\eta_q\mathbf n`, with :math:`a=k_{vol}(e_v-\eta_v)` and
@@ -52,7 +56,7 @@ Algorithm
   tabulated (cubic Hermite in :math:`\log_{10}c`, exact values and derivatives); most points
   (intact, creeping, or below the failure surface) need no iteration at all.
 * **Activity.** The cohesive modes are tested at the creep-only state as in the kernel: the
-  drive of each mode at a small probe multiplier and, for the split r2 criteria in tension,
+  drive of each mode at a small probe multiplier and, for the ``r2_voldev`` types in tension,
   the dual norm of the volumetric and deviatoric stress projections.
 * **Return.** Only points with an active mode solve the reduced complementarity system: the creep
   equation and, for each cohesive mode, the Fischer-Burmeister form :cite:p:`Fischer1992` of
@@ -76,7 +80,7 @@ Accuracy
 --------
 
 The reduced system is solved to round-off, and the stress agrees with the kernel to the
-kernel's tolerance. Two differences are by design: inside the split r2 surfaces the multipliers
+kernel's tolerance. Two differences are by design: inside the ``r2_voldev`` surfaces the multipliers
 are exactly zero, where the kernel's smoothed potential may return tiny "regularized"
 multipliers (about :math:`10^{-7}f_t/E`); and at strongly damaged points with large openings,
 where the kernel accepts states with relative residuals of its large stress scale, the reduced

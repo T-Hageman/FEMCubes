@@ -2,6 +2,7 @@
 
 import numpy as np
 import pytest
+from femcubes.core.utils.maths_utils import crack_density_constant
 
 from femcubes.glaciology.ice_material import IceMaterial
 
@@ -47,7 +48,7 @@ def test_elastic_and_strength_relations_are_consistent():
         ("AT2", None),
         ("HO-AT2", 256.0 / 27.0),
         ("AT1", 8.0 / 3.0),
-        ("HO-AT1", 8.0 / 3.0),
+        ("HO-AT1", crack_density_constant("HO-AT1")),
     ],
 )
 def test_fracture_energy_uses_phasefield_formulation(pf_formulation, gc_factor):

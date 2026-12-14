@@ -66,7 +66,7 @@ MaterialParams make_material_params(
     if (plane_stress && true_2d)
         throw std::invalid_argument("plane_stress and true_2d cannot both be enabled");
     if (true_2d && shared_kernels::is_opening_only(failureType))
-        throw std::invalid_argument("r2_2L_PSD is not available in intrinsic 2-D");
+        throw std::invalid_argument("r2_opening is not available in intrinsic 2-D");
     if (shared_kernels::is_opening_only(failureType))
         // rejects strengths for which f_t is not the uniaxial tensile strength
         shared_kernels::compute_r2_strength_scales(f_t, f_s, failureType, true_2d);
@@ -185,15 +185,12 @@ static KFCR assemble_KF(const MaterialParams& mp,
         mp.failureType, eta_c, dam, strain_visc_el, mp.true_2d);
 
     // Cohesive viscous regularization (unscaled local residual form)
-    const double visc_coh  = 1.0e-6 * mp.bulk * mp.kappa * 1e-2;
+    const double visc_coh  = cohesive_viscosity(mp.bulk, mp.kappa);
     const double damaged_strength = dam * std::max(mp.f_t, mp.f_s);
-    double min_exceed = 1.0e-6 * damaged_strength;
+    double min_exceed = ACTIVITY_TOL * damaged_strength;
 
     // --- determine active failure modes ---
-    // Probe above the eta deviatoric regularisation. At LAMBDA_COH_MIN the
-    // failure gradient tends to zero and would make every loaded shear mode
-    // appear active, even while the stress is below the failure surface.
-    constexpr double LAMBDA_COH_PROBE = 1.0e-9;
+    // Probe above the eta deviatoric regularisation (LAMBDA_COH_PROBE).
     VecX lambda_c_probe = lambda_c.cwiseMax(LAMBDA_COH_PROBE);
     EtaResult er_probe = compute_eta(
         nl_c, strain_visc_el, lambda_c_probe, mp.true_2d);
@@ -201,7 +198,7 @@ static KFCR assemble_KF(const MaterialParams& mp,
         mp.f_t, mp.f_s, mp.bulk, mp.G2_over_G1, mp.DP_phi, mp.DP_q,
         mp.failureType, er_probe.eta, dam, strain_visc_el, mp.true_2d);
 
-    // "r2_2L_PSD": with every multiplier at its bound eta = 0, where the
+    // "r2_opening": with every multiplier at its bound eta = 0, where the
     // potential is not differentiable; onset is then decided below from the
     // gauge of the stress. Once a direction has opened the potential is
     // smooth, and a direction at its bound is tested with its drive at the
@@ -222,7 +219,7 @@ static KFCR assemble_KF(const MaterialParams& mp,
         // Complementarity requires every interior split-r2 multiplier to
         // satisfy its cohesive drive equation. Do not let the onset
         // hysteresis reclassify either independent mode as inactive.
-        if ((shared_kernels::is_split_r2(mp.failureType) || opening_only)
+        if ((shared_kernels::is_voldev(mp.failureType) || opening_only)
             && lambda_c(i) > LAMBDA_COH_MIN + INTERIOR_LAMBDA_TOL) {
             active_coh[i] = true;
             continue;
@@ -254,7 +251,7 @@ static KFCR assemble_KF(const MaterialParams& mp,
     // volumetric penalty must continue to protect against interpenetration
     // in compression.
     const Vec6& i1vec = mp.true_2d ? I1vec2d() : k_I1vec;
-    const bool r2_2l_tensile = shared_kernels::is_split_r2(mp.failureType)
+    const bool r2_voldev_tensile = shared_kernels::is_voldev(mp.failureType)
         && i1vec.dot(strain_visc_el) >= 0.0;
     if (!freeze_active && opening_closed) {
         // Gauge of the stress on the cone lambda >= 0 of the principal
@@ -267,11 +264,11 @@ static KFCR assemble_KF(const MaterialParams& mp,
         const shared_kernels::OpeningOnset onset = shared_kernels::compute_opening_onset(
             normal_stress, trace_weight, dev_weight);
 
-        if (onset.gauge > dam * (1.0 + 1.0e-10)) {
+        if (onset.gauge > dam * (1.0 + ONSET_TOL)) {
             for (int i = 0; i < nl_c; ++i)
                 active_coh[i] = onset.opens[i];
         }
-    } else if (!freeze_active && r2_2l_tensile) {
+    } else if (!freeze_active && r2_voldev_tensile) {
         const EigenStrainDirections fd = compute_eta_directions(
             strain_visc_el, mp.true_2d);
         const R2StrengthScales strengths = compute_r2_strength_scales(
@@ -287,7 +284,7 @@ static KFCR assemble_KF(const MaterialParams& mp,
         const double dev_ratio = std::max(dev_projection, 0.0) / dev_strength;
         const double dual_strength_ratio = std::hypot(vol_ratio, dev_ratio);
 
-        if (dual_strength_ratio > 1.0 + 1.0e-10) {
+        if (dual_strength_ratio > 1.0 + ONSET_TOL) {
             if (vol_projection > 0.0)
                 active_coh[0] = true;
             if (dev_projection > 0.0)
@@ -1101,7 +1098,7 @@ IPResult run_newton(const MaterialParams& mp,
         set_elastic_predictor();
     }
 
-    // "r2_2L_PSD": a closed point whose stress exceeds the onset gauge starts
+    // "r2_opening": a closed point whose stress exceeds the onset gauge starts
     // from the solution along its onset direction. From eta = 0 the Newton
     // iteration cannot be used: the regularised potential has the curvature
     // dam Q / eps there, far above the elastic stiffness, so the steps stay
@@ -1123,7 +1120,7 @@ IPResult run_newton(const MaterialParams& mp,
             normal_stress,
             strengths.f_t_vol * strengths.f_t_vol / 9.0,
             0.5 * strengths.f_s_dev * strengths.f_s_dev);
-        if (onset.gauge > dam * (1.0 + 1.0e-10)) {
+        if (onset.gauge > dam * (1.0 + ONSET_TOL)) {
             const Vec6 eta_direction = eta_start.deta_dl.transpose() * onset.direction;
             const Vec6 stress_direction = mp.D_el * eta_direction;
             const double amplitude = shared_kernels::solve_opening_amplitude(
@@ -1300,11 +1297,11 @@ IPResult run_newton(const MaterialParams& mp,
     // criteria. Split-r2 models must instead satisfy the strict residual
     // contract so an inconsistent two-mode tangent is never returned to the
     // global solver.
-    if (!converged && !shared_kernels::is_split_r2(mp.failureType)
+    if (!converged && !shared_kernels::is_voldev(mp.failureType)
         && !shared_kernels::is_opening_only(mp.failureType)) {
         constexpr double RECOVERY_REL_TOL = 5.0e-4;
         constexpr double VISCOUS_RECOVERY_REL_TOL = 1.0e-3;
-        const double cohesive_recovery_rel_tol = mp.failureType == "r2_DP"
+        const double cohesive_recovery_rel_tol = mp.failureType == "r2_coaxial_DP"
             ? 5.0e-2
             : 2.0e-2;
         const double stress_recovery_tol = std::max(
@@ -1591,7 +1588,7 @@ IPResult update_ip_state(const MaterialParams& mp,
     // previous time-step values so the outer FEniCS Newton can retry
     // with a smaller time step rather than crashing.
     // ---------------------------------------------------------------
-    // The multipliers of "r2_2L_PSD" belong to the principal directions in
+    // The multipliers of "r2_opening" belong to the principal directions in
     // ascending order of principal strain. A change of that order between
     // two calls would hand each reused multiplier to another direction, so
     // rebuild the initial guess from the previous cohesive strain on the
@@ -1701,7 +1698,7 @@ IPResult update_ip_state(const MaterialParams& mp,
                 have_continuation_state = false;
                 try {
                     // The coupled path is effective for compression-dominated
-                    // r2_DP states, where separating the parameter ramps can
+                    // r2_coaxial_DP states, where separating the parameter ramps can
                     // cross a less favorable active-set branch.
                     result = advance_continuation_segment(
                         zero_trial_strain, total_strain,

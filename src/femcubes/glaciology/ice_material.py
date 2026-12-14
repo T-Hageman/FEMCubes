@@ -44,7 +44,7 @@ class IceMaterial:
       for ``AT2``, independent of :math:`T`; for ``AT1``, ``HO-AT1`` and
       ``HO-AT2`` the strength calibration
       :func:`~femcubes.core.utils.maths_utils.ft_to_Gc`,
-      :math:`G_c = c\,f_t^2\ell/E(p)` (:math:`c = 8/3` for the AT1 types,
+      :math:`G_c = c\,f_t^2\ell/E(p)` (:math:`c = 8/3` for ``AT1``, about 2.5655 for ``HO-AT1``,
       :math:`256/27` for ``HO-AT2``), which grows with porosity as
       :math:`(1-p)^{-4}` and, with the constant :math:`f_t`, does not depend
       on :math:`T`.
@@ -189,7 +189,7 @@ class IceMaterial:
         (whose strength does not follow from ``Gc``). The other formulations
         use the strength calibration
         :func:`~femcubes.core.utils.maths_utils.ft_to_Gc`,
-        ``Gc = c*f_t**2*ell0/E`` with ``c = 8/3`` (``AT1``, ``HO-AT1``) or
+        ``Gc = c*f_t**2*ell0/E`` with ``c = 8/3`` (``AT1``), about 2.5655 (``HO-AT1``) or
         ``256/27`` (``HO-AT2``, the AT2 peak-stress calibration): with the
         constant :meth:`Get_Tensile_Strength` and ``E ~ (1-porosity)**4``,
         this toughness grows with porosity as ``(1-porosity)**-4`` and does

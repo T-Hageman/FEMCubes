@@ -13,6 +13,7 @@ import numpy as np
 import numpy.typing as npt
 from scipy.spatial import cKDTree
 
+from femcubes.core.mesh._mesh_dofs import _STANDARD_FIELD_FAMILIES
 from femcubes.core.mesh.refinement.config import FieldThresholdIndicatorConfig
 
 
@@ -379,7 +380,7 @@ def _resolve_scalar_field(mesh_wrapper: Any, field_name: str):
             f"Refinement indicator field '{field_name}' must be scalar; "
             f"received value shape {definition.value_shape}."
         )
-    if definition.family not in {"CG", "DG", "Quadrature"}:  # pragma: no cover - FieldDefinition already restricts supported families
+    if definition.family not in _STANDARD_FIELD_FAMILIES | {"Quadrature"}:  # pragma: no cover - FieldDefinition already restricts supported families
         raise ValueError(
             f"Refinement indicator field '{field_name}' uses unsupported family "
             f"{definition.family!r}."

@@ -13,7 +13,7 @@ from femcubes.core.mesh.tests.test_mesh_refinement_manager import _successful_de
 
 
 def _migration_case(params, dim, quadrature_degree):
-    """Build a detached refined mesh with mixed, DG, and quadrature storage."""
+    """Build a detached refined mesh with mixed, DG, bubble-enriched and quadrature storage."""
 
     params.dim = dim
     params.Lz = 1.0
@@ -21,6 +21,7 @@ def _migration_case(params, dim, quadrature_degree):
     wrapper = Mesh(params)
     wrapper.Add_Field("cg", "Continuous scalar", "CG", 3)
     wrapper.Add_Vector_Field("vector", "Continuous vector", "CG", 3, dim)
+    wrapper.Add_Vector_Field("bubble", "Bubble-enriched vector", "CG_Bubble", 2, dim)
     wrapper.Add_Field("dg", "Discontinuous polynomial", "DG", 2)
     wrapper.Add_Field("historyOld", "Previous cell history", "DG", 0)
     wrapper.Add_Quadrature_Field("samples", "Scalar samples", ())

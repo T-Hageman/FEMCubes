@@ -100,9 +100,6 @@ The goals are:
 - Use `# pragma: no cover` only for truly defensive, effectively
   unreachable, or environment-dependent branches. Do not use it to hide
   reachable logic that should be tested.
-- For `numba.njit` functions, coverage may miss the compiled body. When
-  branch coverage matters, add tests against `.py_func` in addition to
-  normal runtime tests.
 - For MPI/distributed logic, add dedicated MPI-aware tests when behavior
   depends on rank ownership, communication, or distributed layouts.
 
@@ -164,6 +161,15 @@ The goals are:
   - named markers
   - a sample `ParamsTemplate`
 - Keep API docs and example scripts synchronized with the actual code.
+- Write documentation pages, example pages in particular, in the style
+  of an academic paper: the text adds insight to the figures rather
+  than repeating what they already show. Explain why a result looks as
+  it does (the mechanism, the role of a parameter or setting, agreement
+  or disagreement with theory and the cited literature, the limits of
+  the set-up), and cite where a statement rests on published work. A
+  sentence that only narrates a figure ("the force rises, peaks and
+  then drops") is redundant; state what it shows instead ("the drop at
+  constant displacement means the crack grows unstably").
 - Repo-internal guidance like this file should stay outside the
   published Sphinx docs unless there is a reason to expose it to users.
 

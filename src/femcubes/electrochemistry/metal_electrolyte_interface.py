@@ -4,7 +4,6 @@ import numpy as np
 from dolfinx import fem
 from mpi4py import MPI
 from petsc4py import PETSc
-from ufl import Measure
 
 from femcubes.core.base_model import BaseModel
 from femcubes.core.mesh.mesh import Mesh
@@ -293,7 +292,7 @@ class MetalElectrolyteInterface(BaseModel):
         theta_tr = self.mesh.Get_Trial_Function("theta_ads", self.My_Step)
         facet_mesh = self.mesh.Get_Field("theta_ads").function_space.mesh
         zero = fem.Constant(facet_mesh, 0.0)
-        dGamma = Measure("dx", domain=facet_mesh)
+        dGamma = self.mesh.Get_Measure("dx", mesh=facet_mesh)
         return zero * theta_t * theta_tr * dGamma, zero * theta_t * dGamma
 
     def Update_Weak_Constants(self, time_constant, dt_constant, step: int) -> bool:

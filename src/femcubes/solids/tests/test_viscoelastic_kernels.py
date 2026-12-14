@@ -83,6 +83,33 @@ def test_standard_j2_tangent_matches_finite_difference():
         )
 
 
+@pytest.mark.parametrize("scale", [1.0e-4, 1.0e-3, 1.0e-2, 1.0])
+def test_weakly_stressed_points_return_the_stress_of_their_creep_strain_and_its_tangent(scale):
+    # Ice at the strains of the tensile_ice example (scale 1: 0.24 MPa) down to a stress of 24 Pa. With an absolute
+    # local tolerance of 1e-9 (lame + 2 shear), about 22 Pa, the kernel returned the trial stress with the creep
+    # strain of the step below about 2e4 Pa, and a tangent that included the creep.
+    n_exp, glen_a, youngs, poisson, dt = 3.0, 1.0e-24, 9.5e9, 0.35, 333.0
+    shear = youngs / (2.0 * (1.0 + poisson))
+    lame = 2.0 * shear * poisson / (1.0 - 2.0 * poisson)
+    eta_vp = (3.0 ** ((n_exp + 1.0) / 2.0) / (2.0 * glen_a)) ** (1.0 / n_exp)
+    kernel = ViscoElasticKernels(eta_vp, n_exp, lame, shear)
+
+    def evaluate(strain):
+        stress, strain_p, tangent = np.zeros(6), np.zeros(6), np.zeros(36)
+        kernel(strain, dt, False, np.ones(1), stress, strain_p, np.zeros(6), tangent, np.zeros(1), np.zeros(1))
+        return stress, strain_p, tangent.reshape(6, 6)
+
+    strain = scale * np.array([2.0e-5, -1.0e-5, 0.0, 0.0, 0.0, 3.0e-6])
+    stress, strain_p, tangent = evaluate(strain)
+    elastic = lame * np.outer([1.0, 1.0, 1.0, 0.0, 0.0, 0.0], [1.0, 1.0, 1.0, 0.0, 0.0, 0.0]) + 2.0 * shear * np.eye(6)
+    assert np.linalg.norm(stress - elastic @ (strain - strain_p)) <= 1.0e-12 * np.linalg.norm(stress)
+
+    direction = np.array([0.3, -1.1, 0.4, 0.0, 0.0, 0.7])
+    h = 1.0e-6 * np.linalg.norm(strain)
+    difference = (evaluate(strain + h * direction)[0] - evaluate(strain - h * direction)[0]) / (2.0 * h)
+    assert np.linalg.norm(difference - tangent @ direction) <= 1.0e-7 * np.linalg.norm(tangent @ direction)
+
+
 def test_damaged_elastic_return_uses_the_damage_scaled_tangent():
     lame = 4.0
     shear = 3.0

@@ -36,6 +36,7 @@ The smoke tests in ``examples/test_examples.py`` run every case with
 
    fracture/cohesive_phasefield
    fracture/viscoelastic_fracture
+   fracture/torsion_cylinder
    fracture/multidomain_tensile_bar
 
 .. toctree::

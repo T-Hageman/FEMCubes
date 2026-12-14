@@ -69,7 +69,6 @@ def build_params(quick: bool = False, plots: bool = True, output_dir: Path | Non
         R_pit: float = 5.0e-3           # Pit radius (m)
         dx: float = 2.0e-3              # Element size away from the metal (m)
         dx_metal: float = 2.5e-4        # Element size on the metal surface (m)
-        Quadrature_Degree: int = 3
 
         ## Electrolyte: the dissolved species, read by the electrolyte, boundary and surface models.
         # Per species: diffusivity (m^2/s), charge number (-) and initial concentration C0 (mol/m^3);

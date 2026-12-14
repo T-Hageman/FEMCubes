@@ -56,7 +56,6 @@ def build_params(include_interface: bool = True, quick: bool = False, plots: boo
         L: float = 1.0e-3               # Side length of each square (m)
         dx: float = 1.0e-4              # Element size away from the interface (m)
         dx_interface: float = 2.0e-5    # Element size at the interface (m)
-        Quadrature_Degree: int = 3
 
         ## Electrolyte (domain:left): the dissolved species, read by the electrolyte, boundary and interface models.
         # Per species: diffusivity (m^2/s), charge number (-) and initial concentration C0 (mol/m^3);

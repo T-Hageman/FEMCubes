@@ -21,9 +21,10 @@ class Cohesive_ViscoElastic_Kernel(_CohesiveViscoElasticBase):
     .. rubric:: Fields
 
     As :doc:`cohesive_viscoelastic`, except that ``LambdaField_coh`` and
-    ``LambdaFieldOld_coh`` have three components for ``r2_2L_PSD`` (the
+    ``LambdaFieldOld_coh`` have three components for ``r2_opening`` (the
     multipliers of the three principal directions), and that there is no
-    ``StrengthRatio`` option.
+    ``StrengthRatio`` option. The failure type ``r2_crack_frame`` is not
+    available (``NotImplementedError``).
 
     .. rubric:: Weak form
 
@@ -39,8 +40,8 @@ class Cohesive_ViscoElastic_Kernel(_CohesiveViscoElasticBase):
       Fischer-Burmeister function :cite:p:`Fischer1992`, with the active set of the cohesive
       modes updated in every iteration (onset from the drive of each mode
       at a probe multiplier, the dual norm of the volumetric and deviatoric
-      stress projections for the split r2 criteria in tension, and the
-      opening gauge on the principal directions for ``r2_2L_PSD``).
+      stress projections for the ``r2_voldev`` types in tension, and the
+      opening gauge on the principal directions for ``r2_opening``).
       :math:`\mathbb{C}_\mathrm{alg}` follows by implicit differentiation
       of the converged local system.
     * **History.** Only :math:`\boldsymbol\varepsilon^v_n` is history; the

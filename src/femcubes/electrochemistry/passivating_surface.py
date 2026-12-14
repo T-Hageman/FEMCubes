@@ -5,7 +5,6 @@ import numpy as np
 from dolfinx import fem
 from mpi4py import MPI
 from petsc4py import PETSc
-from ufl import Measure
 
 from femcubes.core.base_model import BaseModel
 from femcubes.core.mesh.mesh import Mesh
@@ -406,7 +405,7 @@ class PassivatingSurface(BaseModel):
             return None
         facet_mesh = self.mesh.Get_Field(self.coverage_fields[0]).function_space.mesh
         zero = fem.Constant(facet_mesh, 0.0)
-        dGamma = Measure("dx", domain=facet_mesh)
+        dGamma = self.mesh.Get_Measure("dx", mesh=facet_mesh)
         K, F = 0, 0
         for row in self.coverage_fields:
             test = self.mesh.Get_TestFunction(row, self.My_Step)

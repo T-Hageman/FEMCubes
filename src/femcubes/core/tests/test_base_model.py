@@ -1,5 +1,6 @@
 """Tests for ``femcubes.core.base_model``."""
 
+import numpy as np
 import pytest
 
 from femcubes.core.base_model import BaseModel
@@ -63,3 +64,39 @@ def test_base_model_optional_hooks_default_to_noop():
     assert model.Update_Weak_Constants(0.0, 1.0, 0) is False
     assert model.commit() is None
     assert model.reset_step() is None
+
+
+def _clock(dt, steps):
+    """PRIVATE: The time solver's clock after ``steps`` steps of ``dt`` (accumulated, with its rounding)."""
+    t = 0.0
+    for _ in range(steps):
+        t += dt
+    return t
+
+
+# (clock at the switch, switching time, dt): the switching time above, below and at the clock
+_SWITCHES = {
+    "switch_above_clock": (50.0, 0.05e-3 / 1.0e-6, 1.0),               # 50.00000000000001
+    "switch_below_clock": (50.0, float(np.nextafter(50.0, 0.0)), 1.0),
+    "exact": (50.0, 50.0, 1.0),
+    "switch_above_clock_small_dt": (50.0, 0.05e-3 / 1.0e-6, 1.0e-8),
+    "switch_above_clock_dt_below_clock_resolution": (1000.0, float(np.nextafter(1000.0, 2000.0)), 1.0e-8),
+    "clock_above_switch": (_clock(0.1, 10000), 1000.0, 0.1),           # clock 1000.0000000001588
+    "clock_below_switch": (_clock(0.1, 1000), 100.0, 0.1),             # clock 99.9999999999986
+}
+
+
+@pytest.mark.parametrize("clock, switch, dt", _SWITCHES.values(), ids=_SWITCHES.keys())
+def test_adjoining_time_windows_hand_over_without_gap_or_overlap(clock, switch, dt):
+    # Windows (-inf, switch] and [switch, inf): every step is active in exactly one of them, the step ending at the
+    # clock in the first, the step starting at it in the second, and neither window is active a step early or late.
+    model = _RegisteredTestModel("Dummy", _DummyParams(), object())
+
+    def windows(start):
+        return (model._weak_time_window_active(start, dt, None, switch),
+                model._weak_time_window_active(start, dt, switch, None))
+
+    assert windows(clock - 2.0 * dt) == (True, False)
+    assert windows(clock - dt) == (True, False)
+    assert windows(clock) == (False, True)
+    assert windows(clock + dt) == (False, True)

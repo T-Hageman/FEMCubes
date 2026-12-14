@@ -454,3 +454,53 @@ if __name__ == "__main__":
         steps=arguments.steps,
         animation_only=arguments.animation_only,
     )
+
+
+class _RefreshWrapper:
+    """A mesh wrapper stub for refresh_mesh_plot."""
+
+    def __init__(self, tmp_path, due=True):
+        self.params = SimpleNamespace(movie_fps=10, movie_folder=str(tmp_path))
+        self.plots_due = due
+        self.remesh_epoch = 3
+        self.mesh = SimpleNamespace(topology=SimpleNamespace(dim=2, index_map=lambda dim: SimpleNamespace(size_global=42)))
+        self.calls = []
+
+    def get_global_solution_dof_count(self):
+        return 99
+
+    def plot_mesh(self, **kwargs):
+        self.calls.append(kwargs)
+
+
+def _refresh_config(**overrides):
+    from femcubes.core.mesh.refinement import FieldThresholdIndicatorConfig
+    values = {"enabled": True, "indicator": FieldThresholdIndicatorConfig(field="indicator", threshold=0.5),
+              "target_h": 0.1, "replot_on_refinement": True, "save_remesh_animations": True}
+    values.update(overrides)
+    return RefinementConfig(**values)
+
+
+def test_refresh_mesh_plot_draws_the_live_mesh_with_its_epoch_and_movie(tmp_path):
+    from femcubes.core.mesh.refinement import refresh_mesh_plot
+    wrapper = _RefreshWrapper(tmp_path)
+
+    assert refresh_mesh_plot(wrapper, _refresh_config()) is True
+    (call,) = wrapper.calls
+    assert "Mesh epoch 003" in call["annotation"]
+    assert "Global cells: 42" in call["annotation"] and "Global DOFs: 99" in call["annotation"]
+    assert call["show_window"] is True
+    assert call["movie_path"].endswith("mesh_refinement.mp4")
+
+
+@pytest.mark.parametrize("due, overrides", [
+    (False, {}),                                                           # plots not due in this step
+    (True, {"enabled": False}),                                            # refinement off
+    (True, {"replot_on_refinement": False, "save_remesh_animations": False}),  # no mesh plot requested
+])
+def test_refresh_mesh_plot_draws_nothing_unless_requested_and_due(tmp_path, due, overrides):
+    from femcubes.core.mesh.refinement import refresh_mesh_plot
+    wrapper = _RefreshWrapper(tmp_path, due=due)
+
+    assert refresh_mesh_plot(wrapper, _refresh_config(**overrides)) is False
+    assert wrapper.calls == []

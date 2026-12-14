@@ -1,4 +1,4 @@
-"""Tests for the opening-only r2 criterion ("r2_2L_PSD") in the viscoelastic cohesive kernel.
+"""Tests for the opening-only r2 criterion ("r2_opening") in the viscoelastic cohesive kernel.
 
 The principal-space update of ``femcubes.solids._principal_cve`` solves the same point
 problem in the principal strains and serves as the independent reference.
@@ -32,7 +32,7 @@ ONSET_ETA = 1.0e-9
 SQRT2 = math.sqrt(2.0)
 
 
-def _kernel(failure_type="r2_2L_PSD", viscosity=0.0, plane_stress=False, f_t=F_T, f_s=F_S, true_2d=False):
+def _kernel(failure_type="r2_opening", viscosity=0.0, plane_stress=False, f_t=F_T, f_s=F_S, true_2d=False):
     return CohesiveViscoElasticKernels(
         BULK, LAME, SHEAR, viscosity, 3.0,
         f_t, f_s, 1.0, 0.0, F_S,
@@ -108,10 +108,10 @@ def _stress_scale(state, damage):
 
 
 def test_three_multipliers_per_point():
-    assert get_cohesive_num_lambdas("r2_2L_PSD") == 3
-    assert cohesive_multiplier_slots("r2_2L_PSD") == 3
+    assert get_cohesive_num_lambdas("r2_opening") == 3
+    assert cohesive_multiplier_slots("r2_opening") == 3
     # the other types keep their two stored values
-    for failure_type in ("r1", "r1_DP", "r2", "r2_DP", "r2_2L", "r2_2L_DP"):
+    for failure_type in ("r1", "r1_DP", "r2_coaxial", "r2_coaxial_DP", "r2_voldev", "r2_voldev_DP"):
         assert cohesive_multiplier_slots(failure_type) == 2
 
 
@@ -236,14 +236,14 @@ def test_compressive_states_stay_elastic():
     assert np.allclose(values, np.sort(principal_stress, axis=1), rtol=1.0e-9)
 
 
-def test_equals_r2_2L_where_its_cohesive_strain_is_positive_definite():
+def test_equals_r2_voldev_where_its_cohesive_strain_is_positive_definite():
     rng = np.random.default_rng(17)
     n = 200
     strain = _random_strains(rng, n, 1.0e-4)
     strain[:, :3] += rng.uniform(0.5e-4, 4.0e-4, size=(n, 1))
     damage = 10.0 ** rng.uniform(-2.0, 0.0, size=n)
     ours = _update(_kernel(), strain, damage, 3)
-    ref = _update(_kernel("r2_2L"), strain, damage, 2)
+    ref = _update(_kernel("r2_voldev"), strain, damage, 2)
     free = np.array([np.linalg.eigvalsh(_tensor(eta)).min() for eta in ref["eta"]]) > 1.0e-12
     assert np.count_nonzero(free) > 50
     scale = np.maximum(np.abs(ref["stress"]).max(axis=1), 1.0)

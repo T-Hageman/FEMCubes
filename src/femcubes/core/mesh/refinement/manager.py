@@ -13,7 +13,7 @@ from typing import Any
 
 from mpi4py import MPI
 
-from femcubes.core.mesh._mesh_dofs import _MeshDOFs
+from femcubes.core.mesh._mesh_dofs import _STANDARD_FIELD_FAMILIES, _MeshDOFs
 from femcubes.core.mesh.refinement.config import (
     RefinementConfig,
     normalize_refinement_config,
@@ -367,10 +367,12 @@ def _resolve_visualization_request(
     mesh_wrapper,
     config: RefinementConfig,
 ) -> _VisualizationRequest:
-    """PRIVATE: Resolve the ordinary plotting fallbacks used for remeshing."""
+    """PRIVATE: Resolve the ordinary plotting fallbacks used for remeshing; none while plots are not due."""
 
     movie_path = None
     movie_fps = None
+    if not getattr(mesh_wrapper, "plots_due", True):
+        return _VisualizationRequest(show_window=False, movie_path=None, movie_fps=None)
 
     if config.save_remesh_animations:
         movie_fps = getattr(mesh_wrapper.params, "movie_fps", 10)
@@ -392,6 +394,33 @@ def _resolve_visualization_request(
         movie_path=movie_path,
         movie_fps=None if movie_fps is None else int(movie_fps),
     )
+
+
+def refresh_mesh_plot(mesh_wrapper, config=None) -> bool:
+    """Redraw the live mesh in the mesh plot and its movie, as a refinement would, when the config asks for it.
+
+    ``TimeSolver`` calls this at a plotted step (``Plot_Interval``) when the
+    mesh was refined in steps that were not plotted, so that the mesh plot
+    shows the current mesh. Returns whether the mesh was drawn. Collective:
+    every rank must call it.
+    """
+    resolved_config = _resolve_config(mesh_wrapper, config)
+    if not resolved_config.enabled:
+        return False
+    request = _resolve_visualization_request(mesh_wrapper, resolved_config)
+    if not request.show_window and request.movie_path is None:
+        return False
+    mesh_wrapper.plot_mesh(
+        annotation=_mesh_epoch_annotation(
+            mesh_wrapper.remesh_epoch,
+            mesh_wrapper.mesh.topology.index_map(mesh_wrapper.mesh.topology.dim).size_global,
+            mesh_wrapper.get_global_solution_dof_count(),
+        ),
+        show_window=request.show_window,
+        movie_path=request.movie_path,
+        movie_fps=request.movie_fps,
+    )
+    return True
 
 
 def _validate_collective_config(comm, config, visualization) -> None:
@@ -496,9 +525,9 @@ def _validate_step_fields(transferred_state: TransferredFieldState) -> None:
     for step, names in transferred_state.step_fields.items():
         for name in names:
             definition = transferred_state.field_definitions[name]
-            if definition.family not in {"CG", "DG"}:
+            if definition.family not in _STANDARD_FIELD_FAMILIES:
                 raise ValueError(
-                    f"Solution step {step} field '{name}' must use CG or DG storage."
+                    f"Solution step {step} field '{name}' must use CG, DG or CG_Bubble storage."
                 )
             if len(definition.value_shape) > 1:
                 raise ValueError(

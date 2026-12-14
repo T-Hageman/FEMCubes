@@ -22,7 +22,7 @@ DP_PHI = np.degrees(np.arctan(3.0 / (1.0 + POISSON)))
 DP_Q = 9.0e6
 KAPPA = 1.0e-4
 
-FAILURE_TYPES = ("r1", "r2", "r2_2L", "r2_2L_DP", "r1_DP", "r2_DP")
+FAILURE_TYPES = ("r1", "r2_coaxial", "r2_voldev", "r2_voldev_DP", "r1_DP", "r2_coaxial_DP")
 PLANE_STRESS_MODES = (False, True)
 TIME_INCREMENTS = (1.0e-10, 1.0e-8, 1.0e-6, 1.0e-4, 1.0e-2, 1.0e-1, 1.0, 10.0, 100.0, 3600.0)
 DAMAGE_LEVELS = (1.0, 0.5, 0.1, 1.0e-2, 1.0e-3, KAPPA)
@@ -185,7 +185,7 @@ def _build_cases():
 #                 }
 #                 finite = np.logical_and.reduce(list(finite_by_field.values()))
 #                 valid_multipliers = (lambda_v >= -1.0e-14) & (lambda_c[:, 0] >= -1.0e-14)
-#                 if failure_type in {"r1", "r2_2L", "r2_2L_DP", "r1_DP"}:
+#                 if failure_type in {"r1", "r2_voldev", "r2_voldev_DP", "r1_DP"}:
 #                     valid_multipliers &= lambda_c[:, 1] >= -1.0e-14
 
 #                 bad_indices = np.flatnonzero(~finite | ~valid_multipliers)

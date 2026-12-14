@@ -69,6 +69,9 @@ class Cohesive_LinearElastic(Cohesive_ViscoElastic):
                     "kappa": 1.0e-6,         # OPTIONAL (default 1e-3): residual degradation (-)
                     "DP_phi": 0.0,           # OPTIONAL (default 0.0): friction angle of the DP types (deg)
                     "DP_q": 300e6,           # OPTIONAL (default f_s): confined strength cap of the DP types (Pa)
+                    "f_c": 1.5e9,            # OPTIONAL (default 10 f_t): strength in compression along a crack, r2_crack_frame only (Pa)
+                    "k_release": 1.0,        # OPTIONAL (default min(1, (1 - nu) / (2 nu))): strain released in the crack plane per opening, r2_crack_frame only (-)
+                    "kappa_s": 1.0e-7,       # OPTIONAL (default 1e-7): residual stiffness of the total strain, r2_crack_frame only (-)
                     "Inertia": True,         # OPTIONAL (default False): include the inertia term
                     "LE_Damping": 0.0,       # OPTIONAL (default 0.0): damping coefficient c (Pa s/m^2)
                 },

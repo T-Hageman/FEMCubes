@@ -5,6 +5,7 @@ import pytest
 import ufl
 from dolfinx import fem, mesh as dmesh
 from dolfinx.fem.petsc import assemble_matrix, create_matrix
+from mpi4py import MPI
 
 from femcubes.core.mesh.mesh import Mesh
 from femcubes.mesh_generators.notched_tensile_bar import Sample_Parameters
@@ -602,6 +603,39 @@ class TestRefinementOfRestrictedFields:
         expected = fem.Function(theta.function_space)
         expected.interpolate(lambda x: x[1] ** 2)
         np.testing.assert_allclose(theta.x.array, expected.x.array, atol=1e-12)
+
+    @pytest.mark.parametrize("repartition", [False, True])
+    def test_a_restricted_field_with_an_admissible_range_is_clipped_on_its_support_only(self, two_squared_mesh, repartition):
+        from femcubes.core.mesh.refinement import FieldThresholdIndicatorConfig, RefinementConfig
+
+        mesh = two_squared_mesh
+        mesh.Add_Field("mark", "mark", "DG", 0).x.array[:] = 1.0
+        steep = lambda x: 5.0 + (np.sin(17.0 * x[0]) * np.cos(13.0 * x[1]) > 0.0)  # noqa: E731 - 5 or 6 inside cells
+        for name, domain, limits in (("q", "domain:left", {}), ("q_range", "domain:left", {"lower_bound": 5.0, "upper_bound": 6.0}),
+                                     ("q_full", "domain", {"lower_bound": 5.0, "upper_bound": 6.0})):
+            mesh.Add_Quadrature_Field(name, name, (), domain=domain, **limits).interpolate(steep)
+        # The same values as q_range on the left square, inside the range on the right: q_full is clipped where
+        # q_range is. The zeros of the parent-mesh copy of q_range on the right are outside the range and not clipped.
+        full = mesh.fields["q_full"]
+        full.x.array[full.function_space.dofmap.list[mesh.get_domain_cells("domain:right")]] = 5.5
+        config = RefinementConfig(enabled=True, indicator=FieldThresholdIndicatorConfig(field="mark", threshold=0.5),
+                                  target_h=1e-3, buffer_layers=0, repartition=repartition, repartition_imbalance_threshold=1.0)
+
+        for _level in range(2):
+            result = mesh.Refine_From_Indicator(config)
+            assert result.installed
+            counts = {name: result.initial_transfer_diagnostics[name].global_clipped_values for name in ("q", "q_range", "q_full")}
+            assert counts["q"] is None
+            assert counts["q_range"] == counts["q_full"] > 0
+
+        comm = mesh.mesh.comm
+        extremes = {name: (comm.allreduce(float(np.min(mesh.fields[name].x.array, initial=np.inf)), op=MPI.MIN),
+                           comm.allreduce(float(np.max(mesh.fields[name].x.array, initial=-np.inf)), op=MPI.MAX))
+                    for name in ("q", "q_range", "q_full")}
+        assert extremes["q"][0] < 5.0 and extremes["q"][1] > 6.0
+        assert 5.0 <= extremes["q_range"][0] and extremes["q_range"][1] <= 6.0
+        assert 5.0 <= extremes["q_full"][0] and extremes["q_full"][1] <= 6.0
+        assert mesh.Get_Field_Support("q_range").domain_names == ("domain:left",)
 
     def test_restricted_indicators_only_mark_their_subdomain(self, two_squared_mesh):
         mesh = two_squared_mesh

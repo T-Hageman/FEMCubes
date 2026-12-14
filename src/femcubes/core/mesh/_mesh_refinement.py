@@ -261,15 +261,18 @@ class _MeshRefinement:
         """PRIVATE: Set an interface field to the L2 projection of a proxy's one-sided trace.
 
         The trace of a lifted proxy lies in the interface field's space, so
-        the projection reproduces it exactly.
+        the projection reproduces it exactly. It is an exact transfer, not an
+        integral of the physics: its forms keep their estimated degrees
+        (exact) and are compiled without the mesh's quadrature rule, which
+        would leave the facet mass matrix singular for degrees below 2p.
         """
         space = field.function_space
         entities = self._interface_trace_entities(field_name)
         ds_trace = Measure("ds", domain=self.mesh, subdomain_data=[(1, entities.ravel())])(1)
         test = TestFunction(space)
         mass_form = fem.form(TrialFunction(space) * test * Measure("dx", domain=space.mesh))
-        trace_form = self.Compile_Form(proxy * test * ds_trace) if not proxy.ufl_shape else self.Compile_Form(
-            sum(proxy[i] * test[i] for i in range(proxy.ufl_shape[0])) * ds_trace)
+        trace = proxy * test if not proxy.ufl_shape else sum(proxy[i] * test[i] for i in range(proxy.ufl_shape[0]))
+        trace_form = fem.form(trace * ds_trace, entity_maps=self.get_entity_maps() or None)
         mass = assemble_matrix(mass_form)
         mass.assemble()
         rhs = assemble_vector(trace_form)

@@ -41,7 +41,9 @@ class ExternalForceFromFile(BaseModel):
     (:math:`(1-10^{-6})(1-\phi)^2+10^{-6}` with ``DamagedForces``, else 1).
     The term is assembled while :math:`t \geq t_\mathrm{min}` and
     :math:`t + \Delta t \leq t_\mathrm{max}` (:math:`t` the start of the
-    step). It adds nothing to the Jacobian.
+    step; both limits are compared with a tolerance of
+    :math:`10^{-6}\,\Delta t`, see :doc:`prescribed_value`). It adds nothing
+    to the Jacobian.
 
     .. rubric:: Outside the weak form
 

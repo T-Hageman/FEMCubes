@@ -24,12 +24,9 @@ def _constant_six_vector():
     return np.array([[1.0], [2.0], [3.0], [0.4], [0.5], [0.6]])
 
 
-def test_dim_validators_reject_invalid_dimension():
+def test_dim_validator_rejects_invalid_dimension():
     with pytest.raises(ValueError, match="dim must be 2 or 3"):
         maths_utils._validate_dim(4)
-
-    with pytest.raises(ValueError, match="dim must be 2 or 3"):
-        maths_utils._validate_dim_nb.py_func(4)
 
 
 def test_mac_plus_minus_with_scalars():
@@ -116,10 +113,29 @@ def test_ft_to_Gc():
     assert abs(Gc_AT2 - expected_AT2) < 1e-6
     assert abs(Gc_AT1 - expected_AT1) < 1e-6
     assert abs(Gc_HO_AT2 - expected_AT2) < 1e-6
-    assert abs(Gc_HO_AT1 - expected_AT1) < 1e-6
-
+    assert abs(Gc_HO_AT1 - f_t**2 * ell / E * maths_utils.crack_density_constant("HO-AT1")) < 1e-6
     with pytest.raises(ValueError, match="Unknown Phase Field formulation"):
         maths_utils.ft_to_Gc(f_t, E, ell, PF_formulation="Invalid")
+
+
+@pytest.mark.parametrize("rho, expected", [(1/16, 3.1615), (1/8, 3.3593), (1/4, 3.6281), (1/2, 3.9852), (1.0, 4.4485),
+                                           (2.0, 5.0369)])
+def test_fourth_order_at1_constant_matches_the_tabulated_values(rho, expected):
+    # Table 1 of Greco et al. (2025); its entries for rho >= 4 differ in the fourth digit from both the closed form
+    # and the direct solution of the optimal-profile problem (5.7717, 6.6769 and 7.7811 for rho = 4, 8 and 16)
+    assert maths_utils.fourth_order_at1_constant(rho) == pytest.approx(expected, abs=1.0e-4)
+
+
+def test_crack_density_constants():
+    assert maths_utils.crack_density_constant("AT2") == maths_utils.crack_density_constant("HO-AT2") == 2.0
+    assert maths_utils.crack_density_constant("AT1") == pytest.approx(8.0 / 3.0)
+    # HO-AT1: rho = 1/4 at eps = ell / sqrt(2); its optimal crack profile costs 2.565472 c_w ell
+    assert maths_utils.crack_density_constant("HO-AT1") == pytest.approx(2.565472, abs=1.0e-6)
+    with pytest.raises(ValueError, match="Unknown"):
+        maths_utils.crack_density_constant("AT3")
+    with pytest.raises(ValueError, match="positive"):
+        maths_utils.fourth_order_at1_constant(0.0)
+
 
 
 def test_stiffness_matrices():
@@ -170,22 +186,6 @@ def test_projection_and_invariant_helpers():
 def test_tensor_to_mandel_and_back(tensor, dim):
     mandel = maths_utils.Tensor_To_Mandel(tensor, dim)
     reconstructed = maths_utils.Mandel_To_Tensor(mandel, dim)
-
-    assert mandel.shape == (6, 1)
-    assert reconstructed.shape == (dim, dim)
-    assert np.allclose(tensor, reconstructed, atol=1e-8)
-
-
-@pytest.mark.parametrize(
-    ("tensor", "dim"),
-    [
-        (_constant_2d_tensor(), 2),
-        (_constant_3d_tensor(), 3),
-    ],
-)
-def test_tensor_to_mandel_and_back_python_impl(tensor, dim):
-    mandel = maths_utils.Tensor_To_Mandel.py_func(tensor, dim)
-    reconstructed = maths_utils.Mandel_To_Tensor.py_func(mandel, dim)
 
     assert mandel.shape == (6, 1)
     assert reconstructed.shape == (dim, dim)
@@ -316,38 +316,6 @@ def test_voigt_stress_ufl_round_trip_2d():
 
 
 @pytest.mark.parametrize(
-    ("tensor", "dim"),
-    [
-        (_constant_2d_tensor(), 2),
-        (_constant_3d_tensor(), 3),
-    ],
-)
-def test_tensor_to_voigt_strain_and_back_python_impl(tensor, dim):
-    voigt = maths_utils.Tensor_To_Voigt_Strain.py_func(tensor, dim)
-    reconstructed = maths_utils.Voigt_To_Tensor_Strain.py_func(voigt, dim)
-
-    assert voigt.shape == (6, 1)
-    assert reconstructed.shape == (dim, dim)
-    assert np.allclose(tensor, reconstructed, atol=1e-8)
-
-
-@pytest.mark.parametrize(
-    ("tensor", "dim"),
-    [
-        (_constant_2d_tensor(), 2),
-        (_constant_3d_tensor(), 3),
-    ],
-)
-def test_tensor_to_voigt_stress_and_back_python_impl(tensor, dim):
-    voigt = maths_utils.Tensor_To_Voigt_Stress.py_func(tensor, dim)
-    reconstructed = maths_utils.Voigt_To_Tensor_Stress.py_func(voigt, dim)
-
-    assert voigt.shape == (6, 1)
-    assert reconstructed.shape == (dim, dim)
-    assert np.allclose(tensor, reconstructed, atol=1e-8)
-
-
-@pytest.mark.parametrize(
     ("value", "expected"),
     [
         (-1.5, -1.0),
@@ -357,18 +325,6 @@ def test_tensor_to_voigt_stress_and_back_python_impl(tensor, dim):
 )
 def test_sign_nb(value, expected):
     assert maths_utils.sign_nb(value) == expected
-
-
-@pytest.mark.parametrize(
-    ("value", "expected"),
-    [
-        (-1.5, -1.0),
-        (0.0, 0.0),
-        (2.5, 1.0),
-    ],
-)
-def test_sign_nb_python_impl(value, expected):
-    assert maths_utils.sign_nb.py_func(value) == expected
 
 
 @pytest.mark.parametrize(
@@ -382,14 +338,9 @@ def test_sign_nb_python_impl(value, expected):
         (maths_utils.Voigt_To_Tensor_Stress, _constant_six_vector()),
     ],
 )
-def test_numpy_tensor_conversions_reject_invalid_dim_python_impl(function, arg):
+def test_numpy_tensor_conversions_reject_invalid_dim(function, arg):
     with pytest.raises(ValueError, match="dim must be 2 or 3"):
-        function.py_func(arg, 4)
-
-
-def test_numba_tensor_conversion_rejects_invalid_dim_runtime():
-    with pytest.raises(ValueError, match="dim must be 2 or 3"):
-        maths_utils.Tensor_To_Mandel(_constant_3d_tensor(), 4)
+        function(arg, 4)
 
 
 @pytest.mark.parametrize(

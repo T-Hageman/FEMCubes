@@ -17,8 +17,8 @@ benchmark script only defines its case.
 # complete study: every even rank count from 56 down to 2
 python benchmarks/scaling_cohesive_elastic.py
 
-# a shorter selection, cut off after 200 s of simulated time
-python benchmarks/scaling_cohesive_elastic.py --cores 2 4 8 --end-time 200
+# a short check: three rank counts, stopped after 60 s, before the cracks start
+python benchmarks/scaling_cohesive_elastic.py --cores 2 4 8 --end-time 60
 ```
 
 Results (`scaling_results.csv`, one JSON file per run, and the runtime and

@@ -41,7 +41,6 @@ def run_tests() -> int:
         "-ra",
         "--strict-markers",
         "-W", "default",
-        "-W", "ignore:.*faster on contiguous arrays:numba.core.errors.NumbaPerformanceWarning",
         "-W", "ignore::pytest.PytestAssertRewriteWarning",
     ]
     if args.not_full_model:

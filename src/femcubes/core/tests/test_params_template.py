@@ -34,9 +34,7 @@ def test_params_template_initializes_fresh_default_mutables():
     assert first.Global_Measures == {}
     assert first.PROFILE_TIMINGS is False
     assert first.LBFGS_History == 10
-    assert first.LBFGS_LineSearch_MaxIter == 20
-    assert first.LBFGS_LineSearch_Tolerance == pytest.approx(0.9)
-    assert first.LBFGS_LineSearch_MaxResidualGrowth == pytest.approx(2.0)
+    assert not hasattr(first, "LBFGS_LineSearch_Tolerance")          # options of the Wolfe search, per step
     assert first.LBFGS_StagnationIterations == 5
     assert first.LBFGS_RecoveryLineSearchTolerance == pytest.approx(0.1)
     assert first.LBFGS_PowellDamping == pytest.approx(0.2)
@@ -87,3 +85,17 @@ def test_set_elastic_params_derives_bulk_lame_and_shear():
     assert params.Materials["Ice"]["Bulk"] == pytest.approx(6.666666666666667)
     assert params.Materials["Ice"]["Lame"] == pytest.approx(4.0)
     assert params.Materials["Ice"]["Shear"] == pytest.approx(4.0)
+
+
+def test_each_test_writes_to_its_own_default_output_dir(tmp_path):
+    """The root conftest gives every test a default output folder in its own tmp_path, so parallel tests never share
+    one and nothing is written into the working directory."""
+    assert _DefaultParams().output_dir == str(tmp_path / "femcubes_output")
+
+
+class _OwnOutputParams(ParamsTemplate):
+    output_dir = "chosen_by_the_test"
+
+
+def test_a_test_that_sets_output_dir_keeps_it():
+    assert _OwnOutputParams().output_dir == "chosen_by_the_test"

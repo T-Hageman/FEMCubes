@@ -3,9 +3,9 @@
 The case of ``scaling_cohesive_elastic.py`` (the ``full_plate`` case of
 ``examples/fracture/cohesive_phasefield.py`` with the reduced return mapping)
 with the phase-field length scale halved, from 10 mm to 5 mm. The refinement
-target (``ell / 2``) and the crack growth allowed per step (``ell``) follow it,
-so the refined crack band holds about twice as many cells and the final system
-is larger. As the mesh is refined adaptively, the run starts on the same small
+target (``ell / 2``) and the crack growth allowed per step follow it, so the
+refined crack band holds about twice as many cells and the final system is
+larger. As the mesh is refined adaptively, the run starts on the same small
 mesh and only becomes a large problem once the cracks have grown.
 
 Run the study from the repository root with::
@@ -49,7 +49,8 @@ class CohesiveElasticHalfEllScaling(CohesiveElasticScaling):
         params.ell = ell
         params.Materials["Iron"]["ell"] = ell
         params.MeshRefinement = dataclasses.replace(params.MeshRefinement, target_h=ell / 2)
-        params.TimeStepControl["Target_Change"] = ell  # The example's crack growth per step for full_plate
+        # The crack growth allowed per step is set from the length scale in the example, so it scales with it
+        params.TimeStepControl["Target_Change"] = ELL_FACTOR * params.TimeStepControl["Target_Change"]
         return params
 
 

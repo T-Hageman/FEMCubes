@@ -1,23 +1,18 @@
 """Mathematical helper functions used across FEMCubes.
 
 The module mixes small UFL helpers used during variational-form
-construction with NumPy/Numba kernels used for constitutive-model
-updates.  Public helper names use the conventional ``Voigt`` spelling.
+construction with NumPy conversions between tensors and their Mandel
+and Voigt vectors.  Public helper names use the conventional ``Voigt`` spelling.
 """
 
-import numba as nb
+import math
+
 import numpy as np
 from ufl import as_tensor, as_vector, conditional, gt, lt, nabla_grad, sqrt, sym
 
 
 def _validate_dim(dim):
     if dim not in (2, 3):
-        raise ValueError("dim must be 2 or 3.")
-
-
-@nb.njit(cache=True)
-def _validate_dim_nb(dim):
-    if dim != 2 and dim != 3:
         raise ValueError("dim must be 2 or 3.")
 
 
@@ -130,16 +125,77 @@ def ft_to_Gc(f_t, E, ell, PF_formulation="AT2"):
     degradation and zero residual stiffness. AT2/HO-AT2 use the peak-stress
     relation ``Gc = (256/27)*f_t**2*ell/E`` for crack density
     ``phi**2/(2*ell)``. AT1/HO-AT1 use the initial damage threshold,
-    ``Gc = (8/3)*f_t**2*ell/E``. A different elastic split or constraint on
-    lateral strain can require a different strength calibration.
+    ``Gc = c_w*f_t**2*ell/E``, with ``c_w`` from
+    :func:`crack_density_constant` (8/3 for AT1, about 2.5655 for HO-AT1). A
+    different elastic split or constraint on lateral strain can require a
+    different strength calibration.
     """
     if PF_formulation in ("AT2", "HO-AT2"):
         Gc = f_t**2*ell / E * 256.0/27.0
     elif PF_formulation in ("AT1", "HO-AT1"):
-        Gc = f_t**2*ell / E * 8.0/3.0
+        Gc = f_t**2*ell / E * crack_density_constant(PF_formulation)
     else:
         raise ValueError(f"Unknown Phase Field formulation: {PF_formulation}")
     return Gc
+
+
+def fourth_order_at1_constant(rho: float) -> float:
+    """Normalising constant :math:`c_\\rho` of the fourth-order AT1 crack density.
+
+    For the crack density :math:`\\frac{1}{c_\\rho}\\bigl(\\phi/\\varepsilon
+    + \\varepsilon|\\nabla\\phi|^2 + \\rho\\varepsilon^3|\\Delta\\phi|^2\\bigr)`,
+    a crack costs :math:`G_c` per unit area for :cite:t:`Greco2025`
+
+    .. math::
+
+        c_\\rho = \\frac{2(1+\\gamma)}{r} + \\frac{(1+2\\gamma)\\,r}{2\\gamma^2}
+        - \\frac{r^3}{24\\gamma^3},
+        \\qquad \\gamma = \\rho^{-1/2},
+
+    with :math:`r` the positive root of
+    :math:`r(1+\\cosh r) = 2(\\gamma+1)\\sinh r` (the edge of the support of
+    the optimal profile, at :math:`r/\\gamma` times :math:`\\varepsilon`).
+    Unlike 8/3 of AT1 and 2 of AT2, it is not a rational number: the compact
+    support of AT1 meets the hyperbolic profile of the fourth-order operator
+    at a transcendental free boundary. For example, :math:`c_1 = 4.4485` and
+    :math:`c_{1/4} = 3.6281`.
+    """
+    if not 0.0 < rho < math.inf:
+        raise ValueError("rho must be positive and finite.")
+    gamma = rho**-0.5
+
+    def edge(r):
+        return r * (1.0 + math.cosh(r)) - 2.0 * (gamma + 1.0) * math.sinh(r)
+
+    # edge < 0 for small r (slope -2 gamma) and > 0 for large r: bracket the root, then bisect
+    lo, hi = 1.0e-6, 1.0
+    while edge(hi) < 0.0:
+        lo, hi = hi, 2.0 * hi
+    for _ in range(200):
+        mid = 0.5 * (lo + hi)
+        lo, hi = (mid, hi) if edge(mid) < 0.0 else (lo, mid)
+    r = 0.5 * (lo + hi)
+    return 2.0 * (1.0 + gamma) / r + (1.0 + 2.0 * gamma) * r / (2.0 * gamma**2) - r**3 / (24.0 * gamma**3)
+
+
+def crack_density_constant(PF_formulation: str) -> float:
+    """The constant :math:`c_w` of the crack density :math:`\\gamma = \\frac{1}{c_w\\ell}(w(\\phi) + \\dots)`.
+
+    The density is normalised so that a crack costs :math:`G_c` per unit
+    area: 2 for ``AT2`` and ``HO-AT2`` (whose second-gradient terms keep this
+    normalisation :cite:p:`Borden2014`), 8/3 for ``AT1``, and for ``HO-AT1``,
+    whose gradient terms :math:`\\frac{\\ell^2}{2}|\\nabla\\phi|^2 +
+    \\frac{\\ell^4}{16}|\\nabla\\nabla\\phi|^2` are those of
+    :func:`fourth_order_at1_constant` with :math:`\\varepsilon = \\ell/\\sqrt2`
+    and :math:`\\rho = 1/4`, :math:`c_{1/4}/\\sqrt2 \\approx 2.5655`.
+    """
+    if PF_formulation in ("AT2", "HO-AT2"):
+        return 2.0
+    if PF_formulation == "AT1":
+        return 8.0 / 3.0
+    if PF_formulation == "HO-AT1":
+        return _HO_AT1_CONSTANT
+    raise ValueError(f"Unknown Phase Field formulation: {PF_formulation}")
 
 def StiffnessMatrix(Lame, Shear):
     """Build the 6x6 isotropic elastic stiffness matrix (Voigt notation).
@@ -309,9 +365,8 @@ def VoigtCorrectMat():
     C[5,5] = 0.5
     return C
 
-@nb.njit(cache=True)
 def Tensor_To_Mandel(tensor, dim):
-    """Convert a symmetric tensor to Mandel notation (NumPy, JIT-compiled).
+    """Convert a symmetric tensor to Mandel notation (NumPy).
 
     Parameters
     ----------
@@ -325,7 +380,7 @@ def Tensor_To_Mandel(tensor, dim):
     numpy.ndarray
         Shape ``(6, 1)`` Mandel vector.
     """
-    _validate_dim_nb(dim)
+    _validate_dim(dim)
     mandel = np.zeros((6,1))
     mandel[0] = tensor[0,0]
     mandel[1] = tensor[1,1]
@@ -336,9 +391,8 @@ def Tensor_To_Mandel(tensor, dim):
     mandel[5] = np.sqrt(2.0) * tensor[0,1]
     return mandel
 
-@nb.njit(cache=True)
 def Mandel_To_Tensor(mandel, dim):
-    """Convert a Mandel vector back to a symmetric tensor (NumPy, JIT-compiled).
+    """Convert a Mandel vector back to a symmetric tensor (NumPy).
 
     Parameters
     ----------
@@ -352,7 +406,7 @@ def Mandel_To_Tensor(mandel, dim):
     numpy.ndarray
         Shape ``(dim, dim)`` symmetric tensor.
     """
-    _validate_dim_nb(dim)
+    _validate_dim(dim)
     tensor = np.zeros((dim,dim))
     tensor[0,0] = mandel[0,0]
     tensor[1,1] = mandel[1,0]
@@ -431,9 +485,8 @@ def Mandel_To_Tensor_UFL(mandel, dim):
         ]
     return as_tensor(tensor)
 
-@nb.njit(cache=True)
 def Tensor_To_Voigt_Strain(strain_tensor, dim):
-    """Convert a strain tensor to Voigt notation (NumPy, JIT-compiled).
+    """Convert a strain tensor to Voigt notation (NumPy).
 
     Engineering shear strains (factor of 2) are applied.
 
@@ -449,7 +502,7 @@ def Tensor_To_Voigt_Strain(strain_tensor, dim):
     numpy.ndarray
         Shape ``(6, 1)``.
     """
-    _validate_dim_nb(dim)
+    _validate_dim(dim)
     strain_voigt = np.zeros((6,1))
     strain_voigt[0] = strain_tensor[0,0]
     strain_voigt[1] = strain_tensor[1,1]
@@ -460,9 +513,8 @@ def Tensor_To_Voigt_Strain(strain_tensor, dim):
     strain_voigt[5] = 2.0*strain_tensor[0,1]
     return strain_voigt
 
-@nb.njit(cache=True)
 def Voigt_To_Tensor_Strain(strain_voigt, dim):
-    """Convert a Voigt strain vector back to a tensor (NumPy, JIT-compiled).
+    """Convert a Voigt strain vector back to a tensor (NumPy).
 
     Parameters
     ----------
@@ -476,7 +528,7 @@ def Voigt_To_Tensor_Strain(strain_voigt, dim):
     numpy.ndarray
         Shape ``(dim, dim)``.
     """
-    _validate_dim_nb(dim)
+    _validate_dim(dim)
     strain_tensor = np.zeros((dim,dim))
     strain_tensor[0,0] = strain_voigt[0,0]
     strain_tensor[1,1] = strain_voigt[1,0]
@@ -555,7 +607,6 @@ def Voigt_To_Tensor_Strain_UFL(strain_voigt, dim):
         ]
     return as_tensor(strain_tensor)
 
-@nb.njit(cache=True)
 def Tensor_To_Voigt_Stress(stress_tensor, dim):
     """Convert a stress tensor to legacy Voigt notation.
 
@@ -574,7 +625,7 @@ def Tensor_To_Voigt_Stress(stress_tensor, dim):
     numpy.ndarray
         Shape ``(6, 1)`` stress vector in legacy Voigt ordering.
     """
-    _validate_dim_nb(dim)
+    _validate_dim(dim)
     stress_voigt = np.zeros((6,1))
     stress_voigt[0] = stress_tensor[0,0]
     stress_voigt[1] = stress_tensor[1,1]
@@ -585,12 +636,10 @@ def Tensor_To_Voigt_Stress(stress_tensor, dim):
     stress_voigt[5] = stress_tensor[0,1]
     return stress_voigt
 
-@nb.njit(cache=True)
 def sign_nb(a):
     """Return the sign of a scalar as ``-1.0``, ``0.0``, or ``1.0``.
 
-    This Numba-compatible helper is used inside constitutive kernels
-    where calling :func:`numpy.sign` is less convenient.
+    The scalar counterpart of :func:`numpy.sign`, with a float result.
     """
     if a > 0.0:
         return 1.0
@@ -599,7 +648,6 @@ def sign_nb(a):
     else:
         return 0.0
 
-@nb.njit(cache=True)
 def Voigt_To_Tensor_Stress(stress_voigt, dim):
     """Convert a legacy Voigt stress vector back to a symmetric tensor.
 
@@ -615,7 +663,7 @@ def Voigt_To_Tensor_Stress(stress_voigt, dim):
     numpy.ndarray
         Shape ``(dim, dim)`` stress tensor.
     """
-    _validate_dim_nb(dim)
+    _validate_dim(dim)
     stress_tensor = np.zeros((dim,dim))
     stress_tensor[0,0] = stress_voigt[0,0]
     stress_tensor[1,1] = stress_voigt[1,0]
@@ -693,3 +741,6 @@ def Voigt_To_Tensor_Stress_UFL(stress_voigt, dim):
             [stress_voigt[5]      , stress_voigt[1] ],
         ]
     return as_tensor(stress_tensor)
+
+
+_HO_AT1_CONSTANT = fourth_order_at1_constant(0.25) / math.sqrt(2.0)  # c_w of HO-AT1, see crack_density_constant

@@ -1,7 +1,8 @@
-from ufl import FacetNormal, Identity, Measure, conditional, jump
+from ufl import FacetNormal, Identity, conditional, jump
 from ufl import grad, inner, lt, le, gt, sqrt, tr, dot
 from dolfinx import fem
 from dolfinx.mesh import compute_incident_entities, exterior_facet_indices
+from mpi4py import MPI
 from petsc4py import PETSc
 import numpy as np
 
@@ -14,6 +15,39 @@ from femcubes.glaciology.level_set import smooth_level_set_heaviside
 
 # Momentum-only fictitious thickness [m] used outside the LS ice phase.
 h_fict = 1e-6
+# Penalty on non-positive thickness, relative to the lumped capacity W/dt of the mass balance.
+h_penalty_factor = 1.0e6
+
+
+def _ocean_parameters(params):
+    """PRIVATE: Return the water density (default 1030 kg/m^3) and sea level (default 0 m) of ``Materials["Water"]``."""
+    water_params = params.Materials.get("Water", {})
+    return water_params.get("Density", 1030.0), water_params.get("WaterHeight", 0.0)
+
+
+def _grounded_indicator(h, z, rho, rho_ocean, sea_level, gravity):
+    """PRIVATE: Return 1 where the effective pressure at the bed is positive (grounded ice), else 0."""
+    water_depth_at_bed = conditional(lt(z, sea_level), sea_level - z, 0.0)
+    effective_pressure = -gravity * (rho * h - rho_ocean * water_depth_at_bed)
+    return conditional(lt(0.0, effective_pressure), 1.0, 0.0)
+
+
+def _front_pressure(h, h_tr, z, grounded, rho, rho_ocean, sea_level, gravity):
+    """PRIVATE: Return the ice/ocean pressure difference at an ice front and its derivative in the direction ``h_tr``.
+
+    The water depth at the front is ``min(h, <sea_level - z>_+)`` on grounded and ``(rho / rho_ocean) h`` on floating
+    ice (``grounded`` from :func:`_grounded_indicator`).
+    """
+    g = abs(float(gravity))
+    density_ratio = rho / rho_ocean
+    grounded_depth_raw = sea_level - z
+    grounded_depth = conditional(lt(grounded_depth_raw, 0.0), 0.0, conditional(lt(h, grounded_depth_raw), h, grounded_depth_raw))
+    grounded_depth_tr = conditional(lt(grounded_depth_raw, 0.0), 0.0, conditional(lt(h, grounded_depth_raw), h_tr, 0.0))
+    water_depth = grounded * grounded_depth + (1.0 - grounded) * density_ratio * h
+    water_depth_tr = grounded * grounded_depth_tr + (1.0 - grounded) * density_ratio * h_tr
+    pressure = 0.5 * g * (rho * h * h - rho_ocean * water_depth * water_depth)
+    pressure_tr = g * (rho * h * h_tr - rho_ocean * water_depth * water_depth_tr)
+    return pressure, pressure_tr
 
 class ShallowIce(BaseModel):
     r"""Shallow-shelf (SSA) ice flow with DG thickness transport in map view.
@@ -44,6 +78,9 @@ class ShallowIce(BaseModel):
       ``Solution_Steps["h"]``; ``hOld``, ``hOld2`` committed values.
     * ``z``: bed elevation, CG of order ``max(Field_Orders["h"], 1)``; set by
       the user.
+    * ``grounded``: output, :math:`H\,[h>0]\,\chi_g` (1 on grounded ice, 0 on
+      floating ice and where there is no ice), DG of order
+      ``Field_Orders["h"]``, set at every commit.
     * ``T``: temperature in degrees Celsius, CG of order
       ``Field_Orders["Temperature"]`` (else ``Field_Orders["T"]``, else 1); set
       by the user.
@@ -72,15 +109,17 @@ class ShallowIce(BaseModel):
 
     .. math::
 
-        R_h = \sum_i W_i\Bigl(\frac{h_i - h_{n,i}}{\Delta t} + 10^{9}\,h_i\,[h_i\le0]\Bigr)\delta h_i
+        R_h = \sum_i \frac{W_i}{\Delta t}\bigl(h_i - h_{n,i} + \kappa\,h_i\,[h_i\le0]\bigr)\delta h_i
         - \int_\Omega H\,h\,\mathbf{v}\cdot\nabla\delta h\,\mathrm{d}x
         + \int_{\Gamma_\mathrm{int}} H\,h^\mathrm{up}\,(\mathbf{v}^+\cdot\mathbf{n}^+)\,
           (\delta h^+ - \delta h^-)\,\mathrm{d}S
         + \int_{\partial\Omega} H\,h\,(\mathbf{v}\cdot\mathbf{n})\,\delta h\,\mathrm{d}s,
 
     where the first sum is a lumped (nodal, weights :math:`W_i`) backward
-    Euler capacity with a penalty on negative thickness, added through
-    ``Add_KF``; :math:`h^\mathrm{up} = h^+` if
+    Euler capacity with a penalty on non-positive thickness,
+    :math:`\kappa = 10^6` times the capacity, added through ``Add_KF``; it
+    reduces the negative thickness that the transport would give, where ice
+    drains away, by the factor :math:`1+\kappa`. :math:`h^\mathrm{up} = h^+` if
     :math:`\mathbf{v}^+\cdot\mathbf{n}^+>0`, else :math:`h^-`. The outer
     boundary term uses the interior :math:`h` on all boundary facets
     (outflow and inflow); :doc:`shallow_ice_bc` adds the inflow thickness.
@@ -125,15 +164,28 @@ class ShallowIce(BaseModel):
     :math:`\chi_g` and of the clipping. If ``v`` and ``h`` share one step,
     the cross derivatives with respect to the other field are added.
 
+    Apart from the penalty, :math:`R_h` is linear in :math:`h`. Solve the
+    step of ``h`` without a line search (``Step_Line_Searches``): the full
+    Newton step solves the transport, and the next iteration adds the
+    penalty where the thickness became negative. A residual-norm line search
+    shortens this full step, since the residual of the newly penalized nodes
+    rises, and then needs several iterations to activate the penalty.
+
     .. rubric:: Outside the weak form
 
-    * ``commit`` copies ``v`` to ``vOld``, ``hOld`` to ``hOld2`` and ``h`` to
-      ``hOld``; ``reset_step`` restores ``h`` and ``v``.
+    * ``commit`` sets ``grounded`` and copies ``v`` to ``vOld``, ``hOld`` to
+      ``hOld2`` and ``h`` to ``hOld``; ``reset_step`` restores ``h`` and
+      ``v``.
+    * Global measures (see :meth:`Update_Global_Measures`):
+      ``<name>_Volume``, ``<name>_Grounded_Area``, ``<name>_Floating_Area``
+      and ``<name>_Outflow``.
     * ``initialize_fields`` zeroes ``v``, ``vOld``, ``h``, ``hOld``, ``hOld2``;
       set ``z``, ``T``, ``h`` (and ``LS``) afterwards and call
       ``physics.commit()`` once so that the committed fields match.
     * ``Post_Remesh`` rebuilds the temperature-dependent expressions.
-    * No Dirichlet conditions.
+    * No Dirichlet conditions. On an outflow boundary that the ice reaches,
+      the natural condition is a traction-free edge; for an ice front there,
+      add ``Front_Ocean_Stress`` of :doc:`shallow_ice_bc`.
 
     Example model settings
     ----------------------
@@ -144,6 +196,7 @@ class ShallowIce(BaseModel):
             dim = 2                          # REQUIRED: map-plane mesh
             gravity = -9.81                  # REQUIRED: signed gravitational acceleration (m/s^2)
             Solution_Steps = {"v": 0, "h": 1, "LS": 2}  # REQUIRED: "v", "h"; "LS" OPTIONAL (enables the margin)
+            Step_Line_Searches = {1: "None"}  # OPTIONAL, recommended: full Newton steps in the step of h
             Field_Orders = {
                 "v": 2,                      # REQUIRED: CG order of v
                 "h": 1,                      # REQUIRED: DG order of h
@@ -186,7 +239,6 @@ class ShallowIce(BaseModel):
         self.dim = params.dim
         self.UseLumped = True
         self.TimeDiscretization = "Euler" # Euler or BDF2
-        self.print_diagnostics = bool(getattr(params, "ShallowIce_Print_Diagnostics", False))
 
         if "LS" in params.Solution_Steps:
             self.use_level_set_mask = True
@@ -214,6 +266,7 @@ class ShallowIce(BaseModel):
         
         # basal geometry
         mesh.Add_Field("z", "Basal Elevation [m]", "CG", max(params.Field_Orders.get("h", 1), 1), domain=self.domain)
+        mesh.Add_Field("grounded", "Grounded Ice [-]", "DG", params.Field_Orders["h"], domain=self.domain)
         if self.use_level_set_mask:
             if "LS" not in params.Field_Orders:
                 raise ValueError("Glaciology:ShallowIce LS active-domain masking requires Field_Orders['LS'].")
@@ -232,11 +285,8 @@ class ShallowIce(BaseModel):
         # material parameters
         self.iceMat = IceMaterial()
         
-        water_params = self.params.Materials.get("Water", {})
-        self.rho_ocean = water_params.get("Density", 1030.0)
-        self.sea_level = water_params.get("WaterHeight", 0.0)
+        self.rho_ocean, self.sea_level = _ocean_parameters(self.params)
         self.gravity = self.params.gravity
-        self.gravity_magnitude = abs(float(self.gravity))
         ice_params = self.params.Materials["Ice"]
         self.basal_friction = ice_params["C_base"]
         self.apply_front_ocean_stress = bool(ice_params.get("Front_Ocean_Stress", True))
@@ -322,9 +372,7 @@ class ShallowIce(BaseModel):
         hasH = conditional(le(h, 0.0), 0.0, 1.0)
         
         density_ratio = self.rho / self.rho_ocean
-        water_depth_at_bed = conditional(lt(z, self.sea_level),self.sea_level - z,0.0,)
-        effective_pressure = -self.gravity * (self.rho * h - self.rho_ocean * water_depth_at_bed)
-        grounded = conditional(lt(0.0, effective_pressure), 1.0, 0.0)
+        grounded = _grounded_indicator(h, z, self.rho, self.rho_ocean, self.sea_level, self.gravity)
 
         F = 0.0
         K = 0.0
@@ -341,9 +389,9 @@ class ShallowIce(BaseModel):
                     F += h_t * (h - hOld) / dt_constant * dx
                     K += h_t * h_tr / dt_constant * dx
 
-                # penalty term to keep h >= 0
-                F += 1.0e9 * h_t * (1.0 - hasH) * h * dx
-                K += 1.0e9 * h_t * (1.0 - hasH) * h_tr * dx
+                # penalty term to keep h >= 0, relative to the capacity
+                F += h_penalty_factor / dt_constant * h_t * (1.0 - hasH) * h * dx
+                K += h_penalty_factor / dt_constant * h_t * (1.0 - hasH) * h_tr * dx
 
             # Conservative volume flow term for the active ice amount H*h.
             F += -inner(active_domain * h * v, grad(h_t)) * dx
@@ -420,18 +468,7 @@ class ShallowIce(BaseModel):
 
             # Front water-pressure
             if self.use_level_set_mask and self.apply_front_ocean_stress:
-                grounded_water_depth_raw = self.sea_level - z
-                grounded_water_depth = conditional(lt(grounded_water_depth_raw, 0.0),0.0,conditional(lt(h, grounded_water_depth_raw), h, grounded_water_depth_raw),)
-                grounded_water_depth_tr = conditional(lt(grounded_water_depth_raw, 0.0),0.0,conditional(lt(h, grounded_water_depth_raw), h_tr, 0.0),)
-
-                floating_water_depth = density_ratio * h
-                floating_water_depth_tr = density_ratio * h_tr
-                water_depth = grounded * grounded_water_depth + (1.0 - grounded) * floating_water_depth
-                water_depth_tr = grounded * grounded_water_depth_tr + (1.0 - grounded) * floating_water_depth_tr
-
-                pressure = 0.5 * self.gravity_magnitude * (self.rho * h * h - self.rho_ocean * water_depth * water_depth)
-                pressure_tr = self.gravity_magnitude * (self.rho * h * h_tr - self.rho_ocean * water_depth * water_depth_tr)
-                
+                pressure, pressure_tr = _front_pressure(h, h_tr, z, grounded, self.rho, self.rho_ocean, self.sea_level, self.gravity)
                 F += pressure * dot(v_t, grad(active_domain)) * dx
                 if step == self.step_H:
                     K += pressure_tr * dot(v_t, grad(active_domain)) * dx
@@ -493,8 +530,8 @@ class ShallowIce(BaseModel):
                     k_values[i]   = W[i] * 1.0 / dt
 
                 if h <= 0.0:
-                    F_array[idx] += 1.0e9 * W[i] * h
-                    k_values[i]  += 1.0e9 * W[i]
+                    F_array[idx] += h_penalty_factor * W[i] * h / dt
+                    k_values[i]  += h_penalty_factor * W[i] / dt
 
         # Apply K contributions OUTSIDE the localForm() context.
         # Mixing Vec.localForm() with MatSetValuesLocal in the same block
@@ -524,15 +561,16 @@ class ShallowIce(BaseModel):
         """
         Set all fields for this model to zero.
         """
-        for field_name in ("v", "vOld", "h", "hOld", "hOld2"):
+        for field_name in ("v", "vOld", "h", "hOld", "hOld2", "grounded"):
             self.mesh.Zero_Field(field_name, domain=self.domain)
         self._bdf2_active = False
             
     def commit(self) -> None:
         """
-        Commit the current solution by updating old fields.
+        Commit the current solution by updating old fields, and set ``grounded``.
         """
 
+        self.mesh.Set_From_Expression("grounded", self._ice_weight() * self._grounded(), domain=self.domain)
         self.mesh.Copy_Field("v", "vOld", domain=self.domain)
         # BDF2 history shift: hOld2 <- hOld <- h.
         # After the first commit two past levels are available; all subsequent
@@ -544,6 +582,52 @@ class ShallowIce(BaseModel):
     def reset_step(self):
         self.mesh.Copy_Field("hOld", "h", domain=self.domain)
         self.mesh.Copy_Field("vOld", "v", domain=self.domain)
+
+    def Update_Global_Measures(self) -> None:
+        """Set the ice volume, the grounded and floating areas, and the ice flux out of the domain.
+
+        ``<name>_Volume`` is :math:`\\int_\\Omega h\\,\\mathrm{d}x` (m^3), the quantity the mass balance
+        conserves; ``<name>_Grounded_Area`` and ``<name>_Floating_Area`` integrate the ice weight
+        :math:`H\\,[h>0]` over grounded and floating ice (m^2); ``<name>_Outflow`` integrates
+        :math:`H h \\langle\\mathbf{v}\\cdot\\mathbf{n}\\rangle_+` over the outer boundary of the domain, and over
+        its edge to the rest of the mesh on a subdomain (m^3/s). The ice that enters through a boundary
+        with an inflow thickness is measured by :doc:`shallow_ice_bc`.
+        """
+        h = self.mesh.Get_Field("h")
+        v = self.mesh.Get_Field("v")
+        dx = self.mesh.Get_Domain_Integrator(self.domain)
+        ice = self._ice_weight()
+        grounded = self._grounded()
+        forms = {"Volume": h * dx, "Grounded_Area": ice * grounded * dx, "Floating_Area": ice * (1.0 - grounded) * dx}
+
+        active = self._get_active_domain_weight(False)
+        normal = FacetNormal(self.mesh.mesh)
+        _, ds, dS_edge = self._get_facet_integrators()
+        outflow = None
+        if ds is not None:
+            normal_flux = active * h * dot(v, normal)
+            outflow = conditional(gt(normal_flux, 0.0), normal_flux, 0.0) * ds
+        if dS_edge is not None:
+            active_edge = active("+") if self.use_level_set_mask else active
+            normal_flux = active_edge * h("+") * dot(v("+"), normal("+"))
+            edge_flux = conditional(gt(normal_flux, 0.0), normal_flux, 0.0) * dS_edge
+            outflow = edge_flux if outflow is None else outflow + edge_flux
+        forms["Outflow"] = outflow
+
+        comm = self.mesh.mesh.comm
+        for name, form in forms.items():
+            local = fem.assemble_scalar(self.mesh.Compile_Form(form)) if form is not None else 0.0
+            self.params.Global_Measures[f"{self.name}_{name}"] = comm.allreduce(float(local), op=MPI.SUM)
+
+    def _ice_weight(self):
+        """PRIVATE: Return the weight :math:`H\\,[h>0]` of the ice present (``H`` = 1 without a level set)."""
+        h = self.mesh.Get_Field("h")
+        return self._get_active_domain_weight(False) * conditional(le(h, 0.0), 0.0, 1.0)
+
+    def _grounded(self):
+        """PRIVATE: Return the grounding indicator of the current thickness."""
+        return _grounded_indicator(self.mesh.Get_Field("h"), self.mesh.Get_Field("z"), self.rho, self.rho_ocean,
+                                   self.sea_level, self.gravity)
 
     def _get_facet_integrators(self):
         """PRIVATE: Return ``(dS_interior, ds_exterior, dS_edge)`` of the model's domain.
@@ -561,7 +645,7 @@ class ShallowIce(BaseModel):
         subdomain data per integral type). This requires every boundary tag
         touching the subdomain to lie entirely on it.
         """
-        full_measures = (self.mesh.Get_Interior_Facet_Integrator(), Measure("ds", domain=self.mesh.mesh), None)
+        full_measures = (self.mesh.Get_Interior_Facet_Integrator(), self.mesh.Get_Measure("ds"), None)
         if self.domain == "domain":
             return full_measures
         tdim = self.mesh.mesh.topology.dim
@@ -581,7 +665,7 @@ class ShallowIce(BaseModel):
         edge_entities = interior[first_in != second_in]
         swap = second_in[first_in != second_in]
         edge_entities[swap] = edge_entities[swap][:, [2, 3, 0, 1]]
-        dS = Measure("dS", domain=self.mesh.mesh, subdomain_data=[(1, inner_entities.ravel()), (2, edge_entities.ravel())])
+        dS = self.mesh.Get_Measure("dS", subdomain_data=[(1, inner_entities.ravel()), (2, edge_entities.ravel())])
         return dS(1), self._get_exterior_integrator(facets[on_boundary], mesh_exterior), dS(2)
 
     def _get_exterior_integrator(self, domain_exterior: np.ndarray, mesh_exterior: np.ndarray):

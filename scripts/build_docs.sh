@@ -3,7 +3,8 @@
 #
 # Usage:
 #   bash scripts/build_docs.sh          # build HTML docs
-#   bash scripts/build_docs.sh clean    # remove previous build then rebuild
+#   bash scripts/build_docs.sh clean    # remove previous build then rebuild (also drops the pages
+#                                       # of removed sources)
 #
 # The generated site will be at docs/_build/html/index.html
 
@@ -34,7 +35,9 @@ echo "Building HTML documentation..."
 SPHINX_LOG="$(mktemp)"
 trap 'rm -f "$SPHINX_LOG"' EXIT
 
-"$PYTHON" -m sphinx -b html "$DOCS_DIR" "$DOCS_DIR/_build/html" -W --keep-going 2>&1 | tee "$SPHINX_LOG" | tail -20
+# -a writes every page, not only the changed ones, so that the navigation sidebars of all pages
+# stay current when a page is added or moved (the parsed sources are still taken from the cache).
+"$PYTHON" -m sphinx -a -b html "$DOCS_DIR" "$DOCS_DIR/_build/html" -W --keep-going 2>&1 | tee "$SPHINX_LOG" | tail -20
 
 echo ""
 echo "Done. Open the docs with:"

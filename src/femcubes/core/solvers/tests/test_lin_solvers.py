@@ -553,6 +553,41 @@ class TestLinSolversInternalHelpers:
         assert workspace._fieldsplit_is is None
         assert len(calls) == 2
 
+    def test_solve_fieldsplit_solves_two_fields_tied_by_a_penalty(self, monkeypatch):
+        # Energy 1/2 phi' L phi + 1/2 |q|^2 + c/2 |q - phi|^2 on a 1-D chain: the coupling of the higher-order phase field
+        n, penalty = 200, 1.0e4
+        K_mat = PETSc.Mat().createAIJ([2*n, 2*n], nnz=4, comm=PETSc.COMM_SELF)
+        for i in range(n):
+            K_mat[i, i] = 2.01 + penalty
+            K_mat[i, n + i] = K_mat[n + i, i] = -penalty
+            K_mat[n + i, n + i] = 1.0 + penalty
+            if i > 0:
+                K_mat[i, i - 1] = -1.0
+            if i < n - 1:
+                K_mat[i, i + 1] = -1.0
+        K_mat.assemble()
+        F_vec = K_mat.createVecLeft()
+        F_vec.setArray(np.sin(np.arange(2*n)))
+        field_iss = [("phi", PETSc.IS().createStride(n, 0, 1, comm=PETSc.COMM_SELF)),
+                     ("q", PETSc.IS().createStride(n, n, 1, comm=PETSc.COMM_SELF))]
+        solver = _Harness(_build_params(LinearSolver.FIELDSPLIT), object())
+        monkeypatch.setattr(solver, "_build_fieldsplit_is", lambda step, K: field_iss)
+        workspace = SolverWorkspace(signature=(), ksp=PETSc.KSP().create(PETSc.COMM_SELF),
+                                    du=K_mat.createVecRight(), rhs=K_mat.createVecLeft())
+        try:
+            solver._solve_fieldsplit(workspace, K_mat, F_vec, step=0)
+
+            assert workspace.ksp.getConvergedReason() > 0
+            assert workspace.fieldsplit_uses_schur is False
+            residual = F_vec.copy()
+            K_mat.multAdd(workspace.du, F_vec, residual)  # the solve returns the update du = -K^-1 F
+            assert residual.norm() <= 1.0e-4 * F_vec.norm()
+        finally:
+            workspace.ksp.destroy()
+            for _, is_obj in field_iss:
+                is_obj.destroy()
+            K_mat.destroy()
+
     def test_solve_fieldsplit_configures_field_blocks_once_and_reuses_them(self, monkeypatch):
         sub_ksps = [_FakeKSP(), _FakeKSP()]
         fake_pc = _FakePC(sub_ksps=sub_ksps)
@@ -578,7 +613,7 @@ class TestLinSolversInternalHelpers:
         assert workspace._fieldsplit_is == [u_is, p_is]
         assert fake_pc.field_splits == [("u", u_is), ("p", p_is)]
         assert ("setType", PETSc.PC.Type.FIELDSPLIT) in fake_pc.calls
-        assert ("setFieldSplitType", PETSc.PC.CompositeType.ADDITIVE) in fake_pc.calls
+        assert ("setFieldSplitType", PETSc.PC.CompositeType.MULTIPLICATIVE) in fake_pc.calls
         for sub_ksp in sub_ksps:
             assert ("setType", PETSc.KSP.Type.PREONLY) in sub_ksp.calls
             assert ("setType", PETSc.PC.Type.GAMG) in sub_ksp.pc.calls

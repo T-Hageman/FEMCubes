@@ -57,7 +57,9 @@ Available solvers
    multiplier (a field name starting with ``LMultiplier``), whose diagonal
    block is zero, the split is a full Schur-complement factorization with the
    ``selfp`` approximation of the Schur complement, preconditioned by Jacobi;
-   otherwise the blocks are combined additively. Every other block is
+   otherwise the blocks are combined multiplicatively (block Gauss-Seidel,
+   in the order of the fields of the step), so that the coupling between the
+   fields enters the preconditioner. Every other block is
    preconditioned by one GAMG cycle. A step with a single field uses plain
    ``GAMG``.
 
@@ -136,8 +138,8 @@ settings when it is first loaded, the variables are best also set before the
 run starts, for example with ``source scripts/limit_omp.sh`` (which sets
 ``OMP_NUM_THREADS``, ``OPENBLAS_NUM_THREADS`` and ``MKL_NUM_THREADS`` to one).
 When every core already runs a rank, additional threads only compete for the
-same cores and memory bandwidth. The benchmark above therefore limits OpenMP,
-the BLAS library and numba (``NUMBA_NUM_THREADS``) to one thread per rank.
+same cores and memory bandwidth. The benchmark above therefore limits OpenMP
+and the BLAS library to one thread per rank.
 
 API reference
 -------------

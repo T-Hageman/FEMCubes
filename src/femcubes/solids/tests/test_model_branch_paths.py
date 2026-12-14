@@ -1,5 +1,7 @@
 """Focused branch tests for solid-model helper and damage paths."""
 import importlib
+import warnings
+
 import h5py
 import numpy as np
 import pytest
@@ -12,6 +14,7 @@ from petsc4py import PETSc
 from femcubes.core.params_template import ParamsTemplate
 from femcubes.core.mesh.mesh import Mesh
 from femcubes.core.utils.maths_utils import Tensor_To_Mandel_UFL, nabla_s
+from femcubes.solids._cohesive_viscoelastic_base import FAILURE_TYPES, RENAMED_FAILURE_TYPES, resolve_failure_type
 from femcubes.solids.failure_surface_plot import plot_FailureSurface as plot_cohesive_failure_surface
 from femcubes.solids.linear_elastic import LinearElastic
 from femcubes.solids.phase_field import (
@@ -103,7 +106,8 @@ def _build_phasefield_model(
     ell: float = 0.25,
 ):
     params = _base_params(2)
-    params.Field_Orders = {"phasefield": 2 if irreversible_method == "AL" else 1}
+    # AL needs a multiplier one order lower, and the HO variants a quadratic phase field
+    params.Field_Orders = {"phasefield": 2 if irreversible_method == "AL" or pf_formulation.startswith("HO") else 1}
     params.Solution_Steps = {"phasefield": 0}
     params.dt = 1.0e-12
     params.t = 0.0
@@ -259,7 +263,7 @@ def _build_viscoelastic_model(
 
 
 def _build_cohesive_viscoelastic_model(
-    *, consistent_stiffness=False, plane_stress=False, true_2d=False
+    *, consistent_stiffness=False, plane_stress=False, true_2d=False, failure_type="r1"
 ):
     params = _base_params(2)
     params.Field_Orders = {"u": 1}
@@ -278,6 +282,7 @@ def _build_cohesive_viscoelastic_model(
         "f_t": 2.0,
         "f_s": 1.5,
         "kappa": 1.0e-3,
+        "FailureType": failure_type,
     }
     params.Models["Solid"] = {
         "Type": "Solid:Cohesive_ViscoElastic",
@@ -328,6 +333,31 @@ def test_cohesive_viscoelastic_true_2d_uses_embedded_in_plane_stiffness():
 def test_cohesive_viscoelastic_rejects_true_2d_plane_stress_combination():
     with pytest.raises(ValueError, match="cannot both be enabled"):
         _build_cohesive_viscoelastic_model(plane_stress=True, true_2d=True)
+
+
+@pytest.mark.parametrize("old_name, name", sorted(RENAMED_FAILURE_TYPES.items()))
+def test_failure_types_of_version_0_1_resolve_to_their_current_names_with_a_future_warning(old_name, name):
+    with pytest.warns(FutureWarning, match=f"now called '{name}'"):
+        assert resolve_failure_type(old_name) == name
+
+
+@pytest.mark.parametrize("name", FAILURE_TYPES)
+def test_current_failure_types_resolve_to_themselves_without_a_warning(name):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert resolve_failure_type(name) == name
+
+
+def test_unknown_failure_types_are_rejected():
+    with pytest.raises(ValueError, match="Unknown FailureType 'r2_PSD'"):
+        resolve_failure_type("r2_PSD")
+
+
+def test_cohesive_viscoelastic_uses_the_current_name_of_a_failure_type_of_version_0_1():
+    with pytest.warns(FutureWarning, match="now called 'r2_coaxial'"):
+        _, _, model = _build_cohesive_viscoelastic_model(failure_type="r2")
+
+    assert model.failureType == "r2_coaxial"
 
 
 def test_linear_elastic_phasefield_update_is_noop_without_damage():
@@ -1101,7 +1131,7 @@ def test_cohesive_plot_failure_surface_one_lambda_branch_handles_hydrostatic_sta
         "Shear": 3.5e8,
         "f_t": 0.4e6,
         "f_s": 0.4e6,
-        "FailureType": "r2",
+        "FailureType": "r2_coaxial",
     }
 
     output_path = tmp_path / "failure_surface_r2.png"
@@ -1121,7 +1151,7 @@ def test_cohesive_plot_failure_surface_uses_3d_constants_for_an_intrinsic_2d_mat
     lame_2d = youngs * poisson / (1.0 - poisson**2)
     lame_3d = youngs * poisson / ((1.0 + poisson) * (1.0 - 2.0 * poisson))
     material = {"Lame": lame_2d, "Shear": shear, "Bulk": lame_2d + shear, "f_t": 0.4e6, "f_s": 1.0e6,
-                "FailureType": "r2_2L"}
+                "FailureType": "r2_voldev"}
     calls = []
     original = failure_surface_plot_module.compute_strength_surface_point
 
@@ -1143,7 +1173,7 @@ def test_cohesive_plot_failure_surface_uses_3d_constants_for_an_intrinsic_2d_mat
 
 
 def test_cohesive_plot_failure_surface_leaves_the_intrinsic_2d_panel_empty_for_opening_only(tmp_path):
-    material = {"Bulk": 8.8e9, "Lame": 6.5e9, "Shear": 3.5e9, "f_t": 0.4e6, "f_s": 1.5e6, "FailureType": "r2_2L_PSD"}
+    material = {"Bulk": 8.8e9, "Lame": 6.5e9, "Shear": 3.5e9, "f_t": 0.4e6, "f_s": 1.5e6, "FailureType": "r2_opening"}
     output_path = tmp_path / "failure_surface_psd.png"
     plot_cohesive_failure_surface(material, np.linspace(-2.0e6, 1.0e6, 9), output_path, export_hdf5=True)
 

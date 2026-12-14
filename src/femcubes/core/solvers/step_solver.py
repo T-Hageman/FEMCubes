@@ -10,15 +10,34 @@ from femcubes.core.solvers._lbfgs import _LBFGS
 from femcubes.core.solvers._newton import _Newton
 from femcubes.core.solvers._newton_continuation import _NewtonContinuation
 from femcubes.core.solvers._newton_trust_region import _NewtonTrustRegion
-from femcubes.core.solvers._step_solver_base import LineSearchOutcome  # noqa: F401 - part of this module's public API
+from femcubes.core.solvers._line_search import LineSearchOutcome  # noqa: F401 - part of this module's public API
+from femcubes.core.solvers._line_search import check_limits, search_entry
+
+#: The line searches each method offers in ``Step_Line_Searches``, and the reason for every one it rejects.
+_OFFERED_LINE_SEARCHES = {
+    "Newton": ("Backtracking", "Exact", "Wolfe", "None"),
+    "NewtonTrustRegion": ("None",),
+    "NewtonContinuation": ("None",),
+    "LBFGS": ("Exact", "Wolfe", "None"),
+}
+_TRUST_REGION_REASON = ("the dogleg and its radius control are the globalization of this method; for Newton's method with "
+                        "a line search select 'Newton' in Step_Solvers ('None' gives full-step Newton)")
+_REJECTION_REASONS = {
+    "NewtonTrustRegion": _TRUST_REGION_REASON,
+    "NewtonContinuation": _TRUST_REGION_REASON,
+    "LBFGS": ("the l-BFGS direction is a descent direction of the energy, not of the residual-norm merit of "
+              "'Backtracking', which would guarantee neither a decrease nor the positive curvature of the correction pair"),
+}
+#: Settings of the Wolfe search removed in favour of the options of ``Step_Line_Searches``.
+_REMOVED_PARAMETERS = {"LBFGS_LineSearch_MaxIter": "Max_Trials", "LBFGS_LineSearch_Tolerance": "Tolerance",
+                       "LBFGS_LineSearch_MaxResidualGrowth": "Max_Residual_Growth"}
 
 
 class StepSolver(_Newton, _NewtonContinuation, _NewtonTrustRegion, _LBFGS, _ConstrainedStep):
     """Staggered nonlinear solver for a single time step.
 
     Iterates over staggered solution steps, performing Newton--Raphson,
-    Newton trust-region/continuation, or limited-memory BFGS iterations with optional line search within each
-    step.  Multi-pass iteration handles coupling between staggered fields.
+    Newton trust-region/continuation, or limited-memory BFGS iterations with the line search of each step.  Multi-pass iteration handles coupling between staggered fields.
     It is used directly for one-off nonlinear solves and is also the base
     class for :class:`femcubes.core.solvers.time_solver.TimeSolver`.
 
@@ -81,15 +100,25 @@ class StepSolver(_Newton, _NewtonContinuation, _NewtonTrustRegion, _LBFGS, _Cons
             Maps each staggered step to ``"Newton"``,
             ``"NewtonTrustRegion"``, ``"NewtonContinuation"`` or
             ``"LBFGS"``; unspecified steps use Newton.
+        ``Step_Line_Searches`` (default: none listed)
+            Maps staggered steps to their line search: ``"Backtracking"``,
+            ``"Exact"``, ``"Wolfe"`` or ``"None"``, or a dictionary with the
+            search under ``"Type"`` and its options (``"Limits"``, default
+            ``line_search_lims``; for ``"Exact"`` also ``"Tolerance"`` 1e-2;
+            for ``"Wolfe"`` also ``"Tolerance"`` 0.9, ``"Max_Trials"`` 20 and
+            ``"Max_Residual_Growth"`` 2.0).  Steps
+            not listed use the search of their method (Newton:
+            ``"Backtracking"``, l-BFGS: ``"Wolfe"``, the trust-region
+            methods: none).  A search that the method of the step does not
+            offer, or an unknown option, is rejected with the reason (see the
+            documentation of the nonlinear solvers).
         ``LBFGS_History`` (default 10)
-            Number of correction pairs retained by l-BFGS.  The directional
-            l-BFGS line search is configured by
-            ``LBFGS_LineSearch_MaxIter``, ``LBFGS_LineSearch_Tolerance``,
-            and ``LBFGS_LineSearch_MaxResidualGrowth``.
+            Number of correction pairs retained by l-BFGS.
             ``LBFGS_StagnationIterations`` (default 5) controls when the
             base tangent is refreshed at the current iterate, and
-            ``LBFGS_RecoveryLineSearchTolerance`` the tighter directional
-            search used for the first direction from that fresh tangent.
+            ``LBFGS_RecoveryLineSearchTolerance`` (default 0.1) the tighter
+            curvature tolerance of the Wolfe search for the first direction
+            from that fresh tangent.
     physics : Physics
         Assembled physics object.
 
@@ -112,9 +141,9 @@ class StepSolver(_Newton, _NewtonContinuation, _NewtonTrustRegion, _LBFGS, _Cons
     ``solve_innerstep_bfgs(step, residual_scale)``
         Solve one staggered model step with limited-memory BFGS.
     ``Perform_LineSearch(F_old, du, step)``
-        Apply residual-norm backtracking for Newton.
+        Apply the line search of the step to a Newton update.
     ``Perform_LBFGS_LineSearch(F_old, direction, step)``
-        Apply the directional-gradient secant search for l-BFGS.
+        Apply the ``"Wolfe"`` line search (the default of l-BFGS).
 
     Notes
     -----
@@ -128,7 +157,10 @@ class StepSolver(_Newton, _NewtonContinuation, _NewtonTrustRegion, _LBFGS, _Cons
     6. refresh ``K``/``F`` for Newton; l-BFGS normally refreshes only
        ``F``, but also refreshes ``K`` after a rejected curvature update
     7. test convergence from the RMS force-vector L2 norm
-    8. perform a post-pass consistency check across all steps
+    8. perform a post-pass consistency check across all steps; a
+       non-finite post-pass residual (a material point that failed with the
+       state of the other steps) fails the step, so that it is repeated with
+       a smaller time step instead of being retained
     """
 
     # ------------------------------------------------------------------
@@ -183,10 +215,12 @@ class StepSolver(_Newton, _NewtonContinuation, _NewtonTrustRegion, _LBFGS, _Cons
         # Solver parameters
         self.SolverMethod = self._normalize_step_solvers(getattr(params, "Step_Solvers", None))
         
+        removed = [name for name in _REMOVED_PARAMETERS if hasattr(params, name)]
+        if removed:
+            options = ", ".join(f"{name} -> '{_REMOVED_PARAMETERS[name]}'" for name in removed)
+            raise ValueError(f"The parameters {removed} were removed: give the options of the Wolfe line search per step, "
+                             f"Step_Line_Searches = {{step: {{'Type': 'Wolfe', <option>: <value>}}}} ({options}).")
         self.LBFGS_History = getattr(params, "LBFGS_History", 10)
-        self.LBFGS_LineSearch_MaxIter = getattr(params, "LBFGS_LineSearch_MaxIter", 20)
-        self.LBFGS_LineSearch_Tolerance = float(getattr(params, "LBFGS_LineSearch_Tolerance", 0.9))
-        self.LBFGS_LineSearch_MaxResidualGrowth = float(getattr(params, "LBFGS_LineSearch_MaxResidualGrowth", 2.0))
         self.LBFGS_StagnationIterations = getattr(params, "LBFGS_StagnationIterations", 5)
         self.LBFGS_RecoveryLineSearchTolerance = float(getattr(params, "LBFGS_RecoveryLineSearchTolerance", 0.1))
         self.LBFGS_PowellDamping = float(getattr(params, "LBFGS_PowellDamping", 0.2))
@@ -232,6 +266,7 @@ class StepSolver(_Newton, _NewtonContinuation, _NewtonTrustRegion, _LBFGS, _Cons
                 raise ValueError(f"Fields with a Max_Field_Update must not also be Positive_Fields or Fraction_Fields: {overlap}.")
         self.LineSearch = params.line_search
         self.LineSearch_Lims = params.line_search_lims
+        self.StepLineSearches = self._normalize_step_line_searches(getattr(params, "Step_Line_Searches", None))
 
         self._debug_plotting = getattr(params, "_DEBUG_PLOTTING", False)
         self.DEBUG_MEMORY = getattr(params, "DEBUG_MEMORY", False)
@@ -304,6 +339,13 @@ class StepSolver(_Newton, _NewtonContinuation, _NewtonTrustRegion, _LBFGS, _Cons
                 post_pass_norms.append(residual.norm)
                 if not residual.converged:
                     pass_converged = False
+            invalid = [step for step, norm in enumerate(post_pass_norms) if not np.isfinite(norm)]
+            if invalid:
+                # The state reached by the pass is not valid (for instance a material point failed); retaining it
+                # would carry NaN into the committed fields, so the step fails and is repeated with a smaller dt.
+                raise RuntimeError(
+                    f"Post-pass residual of staggered step {', '.join(map(str, invalid))} is not finite."
+                )
 
             if self.n_passes > 1 and pass_converged and not self.n_passes_force:
                 mprint(" All staggered steps converged after post-pass check; ending multi-pass early.")
@@ -349,6 +391,34 @@ class StepSolver(_Newton, _NewtonContinuation, _NewtonTrustRegion, _LBFGS, _Cons
     # ------------------------------------------------------------------
     # Internal Helpers
     # ------------------------------------------------------------------
+
+    def _normalize_step_line_searches(self, configured):
+        """PRIVATE: Validate ``Step_Line_Searches``; returns ``{step: (search, options given)}`` for the listed steps."""
+        if configured is None:
+            return {}
+        if not isinstance(configured, dict):
+            raise TypeError("Step_Line_Searches must be a dictionary keyed by step number.")
+        invalid_steps = set(configured) - set(range(self.n_Staggered_Steps))
+        if invalid_steps:
+            raise ValueError(f"Step_Line_Searches contains unknown step numbers: {sorted(invalid_steps)}.")
+        searches = {}
+        for step, entry in configured.items():
+            search, options = search_entry(entry)
+            method = self.SolverMethod[step]
+            if search not in _OFFERED_LINE_SEARCHES[method]:
+                raise ValueError(f"Line search {search!r} is not offered for step {step} ({method}): "
+                                 f"{_REJECTION_REASONS[method]}. Offered: {list(_OFFERED_LINE_SEARCHES[method])}.")
+            if not self.LineSearch and search != "None":
+                raise ValueError(f"Step_Line_Searches gives the line search {search!r} for step {step}, but line_search "
+                                 "is False, which turns every line search off.")
+            if method == "Newton" and search in ("Exact", "Wolfe") and self._has_limited_fields(step):
+                raise ValueError(f"Line search {search!r} is not offered for step {step}, which solves fields with update "
+                                 "limits (Positive_Fields, Fraction_Fields or Max_Field_Update): the limited trial path is "
+                                 "not a line along which F . p is the derivative of an energy.")
+            if search in ("Exact", "Wolfe") and "Limits" not in options:
+                check_limits(self.LineSearch_Lims, "line_search_lims")
+            searches[step] = (search, options)
+        return searches
 
     def _normalize_step_solvers(self, configured_solvers):
         """PRIVATE: Validate and complete the per-step nonlinear solver map."""

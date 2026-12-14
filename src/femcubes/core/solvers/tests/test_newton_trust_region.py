@@ -32,6 +32,7 @@ class _Physics:
         self.response = response
         self.x = np.array(start, dtype=float)
         self.mesh = self
+        self.models = {}
         self.K = PETSc.Mat().createAIJ((3, 3), nnz=3, comm=MPI.COMM_WORLD)
         self.K.setUp()
         self.F = (PETSc.Vec().createGhost([], size=3, comm=MPI.COMM_WORLD) if ghosted

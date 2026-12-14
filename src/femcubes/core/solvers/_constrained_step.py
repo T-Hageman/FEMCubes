@@ -5,6 +5,7 @@ import numpy as np
 from petsc4py import PETSc
 
 from femcubes.core.utils.mpi_utils import comm, mprint
+from femcubes.core.solvers._line_search import halve_until_finite
 from femcubes.core.solvers._step_solver_base import _StepSolverBase
 
 
@@ -96,18 +97,7 @@ class _ConstrainedStep(_StepSolverBase):
                 self._limit_positive_update(du, step)
                 self._update_solution(du, step)
                 # A step into overflow (exponential rate laws) is halved until the residual is finite again.
-                for _halving in range(10):
-                    F_trial = P.getVecLeft()
-                    P.mult(self.physics.Get_Fvec(step), F_trial)
-                    F_trial.setValues(frozen_global, np.zeros(frozen_global.size))
-                    F_trial.assemble()
-                    finite = np.isfinite(F_trial.norm())
-                    F_trial.destroy()
-                    if finite:
-                        break
-                    du.scale(-0.5)
-                    self._update_solution(du, step)
-                    du.scale(-1.0)
+                halve_until_finite(du, step, self._update_solution, lambda: self._combined_residual_is_finite(P, step, frozen_global))
                 for obj in (du, K_c, F_c):
                     obj.destroy()
         finally:
@@ -119,6 +109,16 @@ class _ConstrainedStep(_StepSolverBase):
     # ------------------------------------------------------------------
     # Internal Helpers
     # ------------------------------------------------------------------
+
+    def _combined_residual_is_finite(self, P, step, frozen_global):
+        """PRIVATE: Whether the combined residual P F of the current state, with the frozen rows zeroed, is finite."""
+        F_trial = P.getVecLeft()
+        P.mult(self.physics.Get_Fvec(step), F_trial)
+        F_trial.setValues(frozen_global, np.zeros(frozen_global.size))
+        F_trial.assemble()
+        finite = np.isfinite(F_trial.norm())
+        F_trial.destroy()
+        return finite
 
     def _row_combination_matrix(self, step, combined_rows):
         """PRIVATE: Return the matrix P (layout of the step's tangent) whose product with the residual replaces rows by combinations.

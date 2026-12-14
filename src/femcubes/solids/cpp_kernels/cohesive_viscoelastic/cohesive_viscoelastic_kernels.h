@@ -55,6 +55,23 @@ using namespace shared_kernels;
 
 static constexpr double LAMBDA_COH_MIN = 0*1.0e-16;  ///< floor on lambda_ci
 
+// Constants of the activity tests and the cohesive regularisation, shared with
+// the reduced update (reduced_cve.cpp).
+
+/// Probe multiplier of the activity test. At LAMBDA_COH_MIN the failure
+/// gradient tends to zero and would make every loaded shear mode appear
+/// active, even while the stress is below the failure surface.
+static constexpr double LAMBDA_COH_PROBE = 1.0e-9;
+/// Drive below which a mode is active, relative to the damaged strength dam max(f_t, f_s).
+static constexpr double ACTIVITY_TOL = 1.0e-6;
+/// Relative margin of the onset tests (r2_voldev dual norm, r2_opening gauge).
+static constexpr double ONSET_TOL = 1.0e-10;
+
+/// Viscosity eta_c of the cohesive regularisation, eta_c lambda_i in the drive of mode i.
+inline double cohesive_viscosity(double bulk, double kappa) {
+    return 1.0e-6 * bulk * kappa * 1e-2;
+}
+
 // --------------------------------------------------------------------------
 // Material parameters
 // --------------------------------------------------------------------------

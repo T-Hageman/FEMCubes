@@ -1,17 +1,19 @@
-"""Crevasses at a grounded ice cliff as the water in front of it drains, with a choice of rheology.
+"""Crevasses at a grounded ice cliff as the water in front of it drains, with a choice of fracture model and rheology.
 
 A smaller version of the ice-cliff case of Hageman (2026, submitted, Section 4.2): a 300 x 200 m
 grounded ice cliff with surface notches every 50 m, loaded by its own weight and by the water
-against its face (right edge). During a 100-hour spin-up the water stands at flotation, so the ice
-is in the state of a buttressed cliff, with or without creep. From t = 0 the water is lowered at the
-rate of the paper (from flotation to zero in one hour), by default down to ``--water-end`` = 80 m,
-and crevasses grow from the notches. The same set-up runs with
+against its face (right edge). During a 100-hour spin-up the water stands at 182 m, 4 m above
+flotation as in the paper, so the ice is in the state of a buttressed cliff, with or without creep;
+the phase field is held at zero until t = 0. From t = 0 the water is lowered at the rate of the paper
+(182 m in one hour), by default down to ``--water-end`` = 80 m, and crevasses grow from the notches. The same set-up runs with
 
 * ``le_cohesive`` / ``ve_cohesive`` -- the cohesive phase-field model with the opening-only
-  strength surface of the paper, without and with Glen creep (``ve_cohesive`` takes several hours),
-* ``le_split`` / ``ve_split`` -- standard (AT1) phase-field fracture of an elastic or viscoelastic
-  solid, with the stress split as the driving force,
-* ``stokes`` / ``glen`` -- a viscous fluid (Newtonian or Glen) with phase-field damage.
+  strength surface of the paper, without and with Glen creep,
+* ``le_split`` / ``ve_split`` -- standard (HO-AT1) phase-field fracture of an elastic or viscoelastic
+  solid, with the stress split as the driving force.
+
+All cases share the phase-field length scale (``ELL``, 5 m; the paper used 1 to 4 m) and the element
+size of the refined crack band (``CRACK_BAND_SIZE``, 2.5 m).
 
 The bed (``--base``) is ``free_slip`` (as in the paper), ``frozen`` (no slip), ``floating`` (ocean
 pressure on the bed) or ``friction`` (linear basal friction with coefficient ``--friction``).
@@ -21,10 +23,9 @@ Run with::
     mpirun -n 8 python examples/glaciology/ice_cliffs.py
     mpirun -n 8 python examples/glaciology/ice_cliffs.py --case ve_cohesive --water-end 0
 
-Options: ``--ell`` (phase-field length scale, m), ``--water-end`` (water level at the end of the
-lowering, m), ``--base``, ``--friction`` (s/m), ``--quick``
-(short, coarse smoke run), ``--no-plots``, ``--output-dir DIR`` (default
-``results/ice_cliffs/<case>`` next to this script).
+Options: ``--water-end`` (water level at the end of the lowering, m), ``--base``,
+``--friction`` (s/m), ``--quick`` (short, coarse smoke run), ``--no-plots``,
+``--output-dir DIR`` (default ``results/ice_cliffs/<case>`` next to this script).
 """
 from pathlib import Path
 
@@ -48,37 +49,34 @@ SOLID_MODELS = {
     "ve_cohesive": "Solid:Cohesive_ViscoElastic",
     "le_split": "Solid:SplitLinearElastic",
     "ve_split": "Solid:SplitViscoElastic",
-    "stokes": "Solid:Stokes",
-    "glen": "Solid:Stokes",
 }
 CASES = list(SOLID_MODELS)
 BASES = ("free_slip", "frozen", "floating", "friction")
-OPTIONS = {"ell": 10.0, "water_end": 80.0, "base": "free_slip", "friction": 0.0}
+OPTIONS = {"water_end": 80.0, "base": "free_slip", "friction": 0.0}
+# Phase-field length scale of all cases (m) and the element size of the refined crack band (m)
+ELL = 5.0
+CRACK_BAND_SIZE = ELL / 2
 
 # Geometry: the paper's cliff is 500 m long; 300 m keeps the run short (five notches instead of nine)
 CLIFF_LENGTH = 300.0            # (m); the cliff face is the right edge x = CLIFF_LENGTH
 CLIFF_HEIGHT = 200.0            # Ice thickness (m); the bed is y = 0
 NOTCH_SPACING = 50.0            # (m); the first notch half a spacing from the left edge, none within half a spacing of the face
 WATER_DENSITY = 1025.0          # (kg/m^3)
-FLOTATION = 910.0 / WATER_DENSITY * CLIFF_HEIGHT  # Water level of a floating cliff, the level before the lowering (m)
-LOWERING_RATE = FLOTATION / 3600.0  # Lowering rate of the paper: from flotation to zero in one hour (m/s)
+WATER_START = 182.0             # Water level before the lowering, as in the paper (m; flotation: 910 / 1025 * 200 = 177.6 m)
+LOWERING_RATE = WATER_START / 3600.0  # Lowering rate of the paper: from WATER_START to zero in one hour (m/s)
 
 
-def build_params(case: str = "le_cohesive", ell: float = 10.0, water_end: float = 80.0, base: str = "free_slip",
-                 friction: float = 0.0, quick: bool = False, plots: bool = True, output_dir: Path | None = None):
+def build_params(case: str = "le_cohesive", water_end: float = 80.0, base: str = "free_slip", friction: float = 0.0,
+                 quick: bool = False, plots: bool = True, output_dir: Path | None = None):
     """Return the parameters of one rheology; ``quick`` gives a coarse, short run."""
     if case not in CASES:
         raise ValueError(f"Unknown case {case!r}; choose from {CASES}.")
     if base not in BASES:
         raise ValueError(f"Unknown base {base!r}; choose from {BASES}.")
-    if ell <= 0.0:
-        raise ValueError("ell must be positive.")
-    if not 0.0 <= water_end < FLOTATION:
-        raise ValueError(f"water_end must be at least 0 and below the flotation level {FLOTATION:.1f} m.")
-    lowering_time = (FLOTATION - water_end) / LOWERING_RATE  # Time to lower the water to water_end (s)
+    if not 0.0 <= water_end < WATER_START:
+        raise ValueError(f"water_end must be at least 0 and below the initial water level {WATER_START:.1f} m.")
+    lowering_time = (WATER_START - water_end) / LOWERING_RATE  # Time to lower the water to water_end (s)
     cohesive = case in ("le_cohesive", "ve_cohesive")
-    fluid = case in ("stokes", "glen")
-    dof = "v" if fluid else "u"
     results_dir = output_dir  # the class body below has its own output_dir parameter
 
     class Params(ParamsTemplate):
@@ -94,7 +92,6 @@ def build_params(case: str = "le_cohesive", ell: float = 10.0, water_end: float 
                                                  NOTCH_SPACING))  # Notch centres along x (m)
         Notch_Width: float = 0.5        # (m)
         Notch_Depth: float = 10.0       # Depth below the surface (m)
-        Quadrature_Degree: int = 3      # Quadrature degree of the point-wise fields (stresses, internal variables)
 
         ## Mesh refinement: refine where the cohesive strain etaNorm (cohesive cases) or the phase field appears
         MeshRefinement = RefinementConfig(
@@ -103,7 +100,7 @@ def build_params(case: str = "le_cohesive", ell: float = 10.0, water_end: float 
             indicator=FieldThresholdIndicatorConfig(field="etaNorm" if cohesive else "phasefield",
                                                     threshold=3e-12 if cohesive else 0.05,
                                                     reduction="cell_max", comparison="greater_equal"),
-            target_h=ell / 4,           # Refine the marked cells down to this element size (m)
+            target_h=CRACK_BAND_SIZE,   # Refine the marked cells down to this element size (m)
             buffer_layers=4,            # Also refine within buffer_layers * target_h of the marked cells
             check_interval=1,           # Check for refinement every n-th time step
             max_levels_per_step=6,      # Refinement passes per time step, each re-solving the same step
@@ -118,28 +115,24 @@ def build_params(case: str = "le_cohesive", ell: float = 10.0, water_end: float 
         Materials: dict = {}
         Materials["Water"] = {          # Read by glaciology:LoweringOceanPressure
             "Density": WATER_DENSITY,   # (kg/m^3)
-            "WaterHeight": FLOTATION,   # Water level before the lowering (m, bed at y = 0)
+            "WaterHeight": WATER_START,  # Water level before the lowering (m, bed at y = 0)
         }
         Materials["Ice"] = {
             "Density": 910.0,           # (kg/m^3)
             "Youngs": 9.5e9,            # Young's modulus (Pa)
             "Poisson": 0.35,
-            "Viscosity": 3e9,           # Dynamic viscosity (Pa.s), Newtonian Stokes only
-            "bulk_visc": 0.0,           # Bulk viscosity (Pa.s), Stokes only
-            "Visc_Type": "Glen" if case != "le_cohesive" else "None",  # Creep law: "Newtonian", "Glen" or "None"; set per case below for Stokes
+            "Visc_Type": "Glen",        # Creep law of the viscoelastic cases; the elastic models do not creep
             "Glen_n": 3.0,              # Glen's flow law exponent
             "Glen_A": 1e-24,            # Glen's flow law rate factor (Pa^-n s^-1)
-            "LE_Damping": 1.0e4,        # Damping coefficient (Pa s/m^2)
-            "visc_max": 1.0e18,         # Maximum viscosity (Pa.s), Glen Stokes only
-            "visc_min": 1.0e4,          # Minimum viscosity (Pa.s), Glen Stokes only
-            "ell": ell,                 # Phase-field length scale (m)
+            "LE_Damping": 1.0e6,        # Damping coefficient (Pa s/m^2), as in the paper
+            "ell": ELL,                 # Phase-field length scale (m)
             "f_t": 0.4e6,               # Tensile strength (Pa)
             "f_s": 1.5e6,               # Strength in compression (Pa) of the strength surface, cohesive models only
             "Gc": 10.0,                 # Fracture energy (J/m^2); set from f_t below for the non-cohesive models
             "pf_damping": 0.0,          # Viscous damping of the phase field (J s/m^3)
             "CrackDrivingForce": "NoTension",  # Energy split of the crack driving force (Split* models: also of the stress); not cohesive models
             "PF_formulation": "AT2",    # Phase-field crack density: "AT1", "AT2", or their higher-order "HO-" forms
-            "FailureType": "r2_2L_PSD",  # Cohesive strength surface: opening-only (principal directions), cohesive models only
+            "FailureType": "r2_opening",  # Cohesive strength surface: opening-only (principal directions), cohesive models only
             "Inertia": True,            # Include the inertia term
             "kappa": 1.0e-3,            # Residual stiffness of fully damaged material (-)
             "Linear_Friction_C": friction,  # Linear basal friction coefficient (s/m), base "friction" only
@@ -152,14 +145,11 @@ def build_params(case: str = "le_cohesive", ell: float = 10.0, water_end: float 
         if not cohesive:
             ice["PF_formulation"] = "HO-AT1"
             ice["Gc"] = ft_to_Gc(ice["f_t"], ice["Youngs"], ice["ell"], ice["PF_formulation"])
-        if fluid:
-            ice.update(Visc_Type="Newtonian" if case == "stokes" else "Glen", LE_Damping=1e3,
-                       CrackDrivingForce="Stress-Based")
         gravity: float = -9.81          # Gravitational acceleration along the last axis (m/s^2)
 
         ## Models: the fields, their staggered solution steps and the models acting on them
-        Solution_Steps = {dof: 0, "phasefield": 1}  # Staggered step of each field: displacements (velocities) first
-        Field_Orders = {dof: 2, "phasefield": 1 if cohesive else 2}  # Polynomial order of each field
+        Solution_Steps = {"u": 0, "phasefield": 1}  # Staggered step of each field: displacements first
+        Field_Orders = {"u": 2, "phasefield": 1 if cohesive else 2}  # Polynomial order of each field
         # Each entry is one model, built from its "Type"; boundary conditions are models as well
         Models: dict = {
             "Solid": {"Type": SOLID_MODELS[case],
@@ -167,18 +157,20 @@ def build_params(case: str = "le_cohesive", ell: float = 10.0, water_end: float 
                       "DamageModel": "PhaseField"
             },
             # Phase field driven by the solid's PsiField (cohesive) or ElasticEnergy; irreversibility through
-            # a history field (cohesive) or an augmented Lagrangian ("AL")
+            # a history field (cohesive) or an augmented Lagrangian ("AL"), which also keeps the HO-AT1 phase field
+            # non-negative
             "pf": {"Type": "Solid:PhaseField",
                    "Material": "Ice",
                    "CDF_field": "PsiField" if cohesive else "ElasticEnergy",
-                   "Irreversible_Method": "Hist" if cohesive else "AL"
+                   "Irreversible_Method": "Hist" if cohesive else "AL",
+                   "Negative_Time_Damage": False  # The phase field stays zero during the spin-up (t <= 0)
             },
             "BC_Left": {"Type": "Boundary:PrescribedValue",
                         "boundary": "left",
-                        "field": dof + "_x",
+                        "field": "u_x",
                         "value": 0.0
             },
-            # Water against the cliff face: at flotation up to t = 0, then lowered to water_end at LOWERING_RATE
+            # Water against the cliff face: at WATER_START up to t = 0, then lowered to water_end at LOWERING_RATE
             "Ocean": {"Type": "glaciology:LoweringOceanPressure",
                       "boundary": "right",
                       "LoweringTime": lowering_time,
@@ -212,13 +204,13 @@ def build_params(case: str = "le_cohesive", ell: float = 10.0, water_end: float 
         else:
             Models["BC_Bottom"] = {"Type": "Boundary:PrescribedValue",
                                    "boundary": "bottom",
-                                   "field": dof + "_y",
+                                   "field": "u_y",
                                    "value": 0.0
             }
             if base == "frozen":
                 Models["BC_Bottom2"] = {"Type": "Boundary:PrescribedValue",
                                         "boundary": "bottom",
-                                        "field": dof + "_x",
+                                        "field": "u_x",
                                         "value": 0.0
                 }
         ModelNames = list(Models)       # The models to build, in this order
@@ -229,7 +221,7 @@ def build_params(case: str = "le_cohesive", ell: float = 10.0, water_end: float 
         n_passes: int = 10              # Maximum passes over the staggered steps; stops early once all have converged
         max_it: int = 20 if cohesive else 50  # Maximum Newton iterations per step and pass
         line_search: bool = True
-        line_search_lims: list = [1.0e-1, 1.0] if cohesive or case == "glen" else [1.0e-2, 1.0]  # Smallest and largest line-search step factor
+        line_search_lims: list = [1.0e-1, 1.0] if cohesive else [1.0e-2, 1.0]  # Smallest and largest line-search step factor
         rel_tol: float = 1e-5           # Converged when the RMS residual is below rel_tol times that after the first update ...
         abs_tol: float = 1e-1           # ... or below abs_tol (N/m; much lower values are below the round-off of this problem)
 
@@ -249,14 +241,14 @@ def build_params(case: str = "le_cohesive", ell: float = 10.0, water_end: float 
                            "dt_min": 1.0e-6,
                            "dt_max": 3600.0,
                            "Measure": "Crack_Length_Change",
-                           "Target_Change": 2.0 * ell
+                           "Target_Change": 2.0 * ELL
         }
 
-        ## Output: field files and live plots
-        output_dir: str = None          # Folder of the field files (None: no files written)
-        write_vtk: bool = False
+        ## Output: time history file and live plots
+        output_dir: str = str(results_dir / "Data") if results_dir is not None else None  # time_data.hdf5 (global measures)
+        write_vtk: bool = False         # No field files
         write_hdf5: bool = False
-        Plot_Fields: list = ["phasefield", dof + "_x", dof + "_y"] + (["p"] if fluid else [])  # Fields plotted during the run
+        Plot_Fields: list = ["phasefield", "u_x", "u_y"]  # Fields plotted during the run
         Plot_Measures: list = [("t", "Crack_Depth")]  # Global measures plotted as (x, y); "t" is the time
         if not plots:
             Plot_Fields, Plot_Measures = [], []
@@ -271,12 +263,12 @@ def build_params(case: str = "le_cohesive", ell: float = 10.0, water_end: float 
     return params
 
 
-def run(case: str = "le_cohesive", ell: float = 10.0, water_end: float = 80.0, base: str = "free_slip",
-        friction: float = 0.0, quick: bool = False, plots: bool = True, output_dir: Path | None = None):
+def run(case: str = "le_cohesive", water_end: float = 80.0, base: str = "free_slip", friction: float = 0.0,
+        quick: bool = False, plots: bool = True, output_dir: Path | None = None):
     """Run one rheology and save its figures to ``output_dir``."""
     isolate_jit_cache()
     output_dir = output_dir if output_dir is not None else default_output_dir(__file__, case)
-    params = build_params(case, ell=ell, water_end=water_end, base=base, friction=friction, quick=quick, plots=plots,
+    params = build_params(case, water_end=water_end, base=base, friction=friction, quick=quick, plots=plots,
                           output_dir=output_dir)
 
     if plots and rank == 0 and case in ("le_cohesive", "ve_cohesive"):

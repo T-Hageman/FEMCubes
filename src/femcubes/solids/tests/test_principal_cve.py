@@ -1,4 +1,4 @@
-"""Opening-only r2 criterion ("r2_2L_PSD"): principal-space integration-point update."""
+"""Opening-only r2 criterion ("r2_opening"): principal-space integration-point update."""
 
 import math
 
@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from scipy.optimize import minimize
 
-from femcubes.solids._principal_cve import PrincipalCVEUpdate, opening_strength_scales, principal_state
+from femcubes.solids._principal_cve import PrincipalCVEUpdate, _inverse3, opening_strength_scales, principal_state
 from femcubes.solids._reduced_cve import ReducedCVEMaterial, ReducedCVEUpdate
 
 E, NU = 9.5e9, 0.35
@@ -144,7 +144,7 @@ def test_states_without_tensile_principal_stress_stay_elastic(update):
                        np.sort(sp, axis=1), rtol=1e-9)
 
 
-def test_equals_r2_2L_where_its_cohesive_strain_is_positive_definite(update):
+def test_equals_r2_voldev_where_its_cohesive_strain_is_positive_definite(update):
     rng = np.random.default_rng(5)
     n = 200
     eps = random_strains(rng, n, 1e-4)
@@ -152,7 +152,7 @@ def test_equals_r2_2L_where_its_cohesive_strain_is_positive_definite(update):
     dam = 10.0 ** rng.uniform(-2.0, 0.0, size=n)
     material = ReducedCVEMaterial.from_model_constants(
         true_2d=False, lame=LAME, shear=MU, bulk=BULK, viscosity=0.0, n_exp=1.0, f_t=F_T, f_s=F_S, kappa=KAPPA,
-        failure_type="r2_2L")
+        failure_type="r2_voldev")
     ours, ref = run(update, eps, dam), run(ReducedCVEUpdate(material), eps, dam)
     free = np.array([np.linalg.eigvalsh(tensor(v)).min() for v in ref["eta"]]) > 1e-12
     assert np.count_nonzero(free) > 50
@@ -222,7 +222,7 @@ def test_creep_update_satisfies_creep_law_and_opening_conditions(update, n_exp):
 
 
 @pytest.mark.parametrize("n_exp", [1.0, 3.0])
-def test_creep_update_equals_r2_2L_where_its_cohesive_strain_is_positive_definite(n_exp):
+def test_creep_update_equals_r2_voldev_where_its_cohesive_strain_is_positive_definite(n_exp):
     rng = np.random.default_rng(8)
     n = 200
     eps, old, dam = creep_states(rng, n)
@@ -230,7 +230,7 @@ def test_creep_update_equals_r2_2L_where_its_cohesive_strain_is_positive_definit
     visco, viscosity = creep_update(n_exp)
     material = ReducedCVEMaterial.from_model_constants(
         true_2d=False, lame=LAME, shear=MU, bulk=BULK, viscosity=viscosity, n_exp=n_exp, f_t=F_T, f_s=F_S,
-        kappa=KAPPA, failure_type="r2_2L")
+        kappa=KAPPA, failure_type="r2_voldev")
     ours = run(visco, eps, dam, dt=CREEP_DT, strain_v_old=old)
     ref = run(ReducedCVEUpdate(material), eps, dam, dt=CREEP_DT, strain_v_old=old)
     free = np.array([np.linalg.eigvalsh(tensor(v)).min() for v in ref["eta"]]) > 1e-12
@@ -261,6 +261,68 @@ def test_creep_tangent_matches_finite_differences(n_exp):
                        - run(visco, down, dam, dt=CREEP_DT, strain_v_old=old)["stress"]) / (2.0 * h)
     assert np.abs(tan - fd).max() <= 1e-6 * E
     assert np.abs(tan - tan.transpose(0, 2, 1)).max() <= 1e-10 * E
+
+
+# states (plane stress, dt / tau, strain, committed creep strain, damage) at which the coupled creep-opening
+# iteration of n = 3 did not converge
+LONG_STEP_STATES = [
+    (False, 1.0e3, [-0.01152274109955984, 0.0026149550925712306, 0.01159120700655723, -0.0012379047676733944,
+                    -0.0007195536623816861, -0.011601605888901106],
+     [1.6335046173038678e-05, -2.3528664565648347e-05, 7.193618392609667e-06, -8.872477662765506e-06,
+      2.714793358690686e-06, 2.9634478692553913e-05], 0.0010000005016367493),
+    (False, 1.0e3, [0.005157407740101995, -0.006864862857312324, 0.004545579850738222, 0.011724584566153013,
+                    -0.012356925282836424, 0.01167620412257573],
+     [-3.017035293694674e-06, 1.4376880924770866e-05, -1.135984563107619e-05, 2.2382404451992565e-05,
+      -6.899365107644771e-06, 5.601831126865245e-06], 0.0),
+    (True, 1.0e5, [0.012939073059741603, -0.00047103838145455236, -0.0016257855535248011, 0.0, 0.0,
+                   -0.0012368069796986718],
+     [-1.1517155524710238e-05, 1.5733310635130625e-05, -4.216155110420385e-06, 0.0, 0.0, -1.4227960943977844e-05],
+     0.024639298117654466),
+    (True, 1.0e5, [0.003598670770322653, 0.0, 0.0, 0.0, 0.0, 0.0],
+     [-7.336448595286391e-06, 6.661344638524434e-08, 7.269835148901143e-06, 0.0, 0.0, -2.855785618814174e-06],
+     0.014905329597066315),
+    (True, 1.0e6, [-0.002166857133978289, 0.004186030902390936, 0.0008843293704081747, 0.0, 0.0,
+                   -0.0016770892647618967],
+     [2.395327401299071e-05, -3.7730986749754554e-06, -2.0180175338015252e-05, 0.0, 0.0, 2.7196527609936215e-06],
+     0.010037556741875946),
+]
+
+
+@pytest.mark.parametrize("plane_stress", [False, True])
+@pytest.mark.parametrize("n_exp", [1.0, 3.0])
+def test_creep_update_converges_for_time_steps_far_above_the_relaxation_time(n_exp, plane_stress):
+    """Regression: the convergence test of the coupled creep-opening iteration had no floor at the round-off of its
+    residual, which grows with dt / tau, and its line search on the residual could stall at a kink of the opening.
+    A point without convergence gets a non-finite stress, which fails the whole step."""
+    rng = np.random.default_rng(61)
+    n = 1000
+    plane, update_3d, viscosity = plane_updates(n_exp)
+    update = plane if plane_stress else update_3d
+    # relaxation time of the deviator at the stress f_t
+    tau = viscosity ** n_exp / (1.5 ** ((n_exp + 1.0) / 2.0) * F_T ** (n_exp - 1.0) * 2.0 * MU)
+    eps = random_strains(rng, n, 1.0)
+    eps *= ((F_T / E) * 10.0 ** rng.uniform(-1.0, 2.5, n) / np.abs(eps).max(axis=1))[:, None]
+    old = random_strains(rng, n, 2e-5)
+    old[:, :3] -= old[:, :3].mean(axis=1, keepdims=True)
+    dam = 10.0 ** rng.uniform(math.log10(KAPPA), 0.0, n)
+    cases = [(ratio, eps, old, dam) for ratio in (1.0e4, 1.0e6)]
+    if n_exp == 3.0:
+        cases += [(ratio, np.array([e]), np.array([o]), np.array([d]))
+                  for ps, ratio, e, o, d in LONG_STEP_STATES if ps == plane_stress]
+    for ratio, eps_k, old_k, dam_k in cases:
+        if plane_stress:
+            eps_k, old_k = eps_k.copy(), old_k.copy()
+            eps_k[:, 3:5] = old_k[:, 3:5] = 0.0
+        out = run(update, eps_k, dam_k, dt=ratio * tau, strain_v_old=old_k)
+        assert np.isfinite(out["stress"]).all() and np.isfinite(out["tangent"]).all()
+        # the creep law, to the round-off of its residual: n dt / tau (lame + 2 shear) / (2 shear) of the strain
+        dev = out["stress"].copy()
+        dev[:, :3] -= dev[:, :3].mean(axis=1, keepdims=True)
+        norm = np.maximum(np.linalg.norm(dev, axis=1, keepdims=True), 1e-300)
+        expected = ratio * tau * 1.5 ** ((n_exp + 1.0) / 2.0) * (norm / viscosity) ** n_exp * dev / norm
+        size = np.abs(out["strain"] - old_k).max(axis=1)
+        floor = 1e-13 * n_exp * ratio * (LAME + 2.0 * MU) / (2.0 * MU) + 1e-11
+        assert (np.abs(out["strain_v"] - old_k - expected).max(axis=1) <= floor * size).all()
 
 
 def test_invalid_creep_constants_are_rejected():
@@ -343,7 +405,7 @@ def test_plane_stress_tangent_is_condensed_and_matches_finite_differences(n_exp)
 
 
 @pytest.mark.parametrize("n_exp", [None, 3.0])
-def test_plane_stress_equals_r2_2L_where_its_cohesive_strain_is_positive_definite(n_exp):
+def test_plane_stress_equals_r2_voldev_where_its_cohesive_strain_is_positive_definite(n_exp):
     rng = np.random.default_rng(23)
     n = 300
     eps, old, dam = plane_states(rng, n)
@@ -353,7 +415,7 @@ def test_plane_stress_equals_r2_2L_where_its_cohesive_strain_is_positive_definit
     plane, _, viscosity = plane_updates(n_exp)
     material = ReducedCVEMaterial.from_model_constants(
         true_2d=False, lame=LAME, shear=MU, bulk=BULK, viscosity=viscosity, n_exp=n_exp or 1.0, f_t=F_T, f_s=F_S,
-        kappa=KAPPA, failure_type="r2_2L")
+        kappa=KAPPA, failure_type="r2_voldev")
     ours = run(plane, eps, dam, dt=CREEP_DT, strain_v_old=old)
     ref = run(ReducedCVEUpdate(material, plane_stress=True), eps, dam, dt=CREEP_DT, strain_v_old=old)
     free = np.array([np.linalg.eigvalsh(tensor(v)).min() for v in ref["eta"]]) > 1e-12
@@ -387,6 +449,16 @@ def test_principal_values_are_the_eigenvalues_largest_first():
     assert (np.abs(principal_values(mandel) - expected) / scale).max() < 1e-7
 
 
+def test_inverse3_matches_lapack_and_gives_nonfinite_entries_for_singular_matrices():
+    rng = np.random.default_rng(3)
+    # the scales of the update: the elastic stiffness (Pa) beside identity rows of closed directions
+    matrices = np.eye(3) + rng.normal(size=(500, 3, 3)) * np.array([1.0e10, 1.0, 1.0])[None, :, None]
+    expected = np.linalg.inv(matrices)
+    assert np.allclose(_inverse3(matrices), expected, rtol=1e-9, atol=1e-9 * np.abs(expected).max())
+    singular = np.array([[[1.0, 2.0, 3.0], [2.0, 4.0, 6.0], [0.0, 1.0, 1.0]]])
+    assert not np.isfinite(_inverse3(singular)).all()
+
+
 def test_strength_ratio_is_one_on_the_strength_surface_and_scales_with_the_stress():
     from femcubes.solids._principal_cve import strength_ratio
 
@@ -398,7 +470,7 @@ def test_strength_ratio_is_one_on_the_strength_surface_and_scales_with_the_stres
         assert strength_ratio([[0.5 * f_t, 0, 0, 0, 0, 0]], 0.25 * one, A, B, opening_only)[0] == pytest.approx(2.0)
         # biaxial tension reaches the surface below f_t
         assert strength_ratio([[f_t, 0, 0.5 * f_t, 0, 0, 0]], one, A, B, opening_only)[0] > 1.2
-    # uniaxial compression: shear failure at f_s for "r2_2L", none for the opening-only set
+    # uniaxial compression: shear failure at f_s for "r2_voldev", none for the opening-only set
     assert strength_ratio([[0, -f_s, 0, 0, 0, 0]], one, A, B, False)[0] == pytest.approx(1.0)
     assert strength_ratio([[0, -f_s, 0, 0, 0, 0]], one, A, B, True)[0] < 1e-9
 
@@ -468,33 +540,37 @@ def test_point_without_converged_local_iteration_gets_nonfinite_stress_and_no_ex
     assert np.isfinite(out["tangent"]).all()
     assert np.array_equal(out["stress"][~failed], reference["stress"][~failed])
     if n_exp is not None:
-        import femcubes.solids._principal_cve as module
-        original = module.coupled_state
-
-        def never_converged(*args, **kwargs):
-            result = original(*args, **kwargs)
-            return (*result[:5], np.zeros_like(result[5]))
-
-        monkeypatch.setattr(module, "coupled_state", never_converged)
+        # the coupled creep-opening iteration: no Newton step beyond its start
+        monkeypatch.setattr(update_3d, "COUPLED_MAX_ITER", 0)
         out = run(update_3d, eps, dam, dt=30.0, strain_v_old=old)
         failed = ~np.isfinite(out["stress"]).all(axis=1)
         assert 0 < failed.sum() < 200 and np.isfinite(out["tangent"]).all()
+        elastic = np.zeros((6, 6))
+        elastic[:3, :3] = LAME
+        elastic[np.arange(6), np.arange(6)] += 2.0 * MU
+        assert np.array_equal(out["tangent"][failed], np.tile(elastic.ravel(), (failed.sum(), 1)))
 
 
 def test_nonfinite_strain_gives_nonfinite_stress_and_no_exception():
     update, update_3d, _ = plane_updates(3.0)
     eps, old, dam = plane_states(np.random.default_rng(23), 20)
-    eps[3, 0], eps[7, 5] = np.nan, np.inf
+    reference = {id(candidate): run(candidate, eps, dam, dt=30.0, strain_v_old=old) for candidate in (update, update_3d)}
+    # bug fix: a positive infinite normal strain made the creep-only reduced update raise in 3-D
+    eps[3, 0], eps[7, 5], eps[11, 1] = np.nan, np.inf, np.inf
+    bad = [3, 7, 11]
     for candidate in (update, update_3d):
         out = run(candidate, eps, dam, dt=30.0, strain_v_old=old)
         finite = np.isfinite(out["stress"]).all(axis=1)
-        assert not finite[3] and not finite[7] and finite[[0, 1, 2, 4, 5, 6]].all()
+        assert not finite[bad].any() and np.delete(finite, bad).all()
+        for name in ("stress", "tangent", "strain_v", "eta"):
+            np.testing.assert_array_equal(np.delete(out[name], bad, axis=0),
+                                          np.delete(reference[id(candidate)][name], bad, axis=0))
 
 
 def test_principal_stress_is_continuous_where_a_direction_starts_to_open():
     # bug fix: the support was chosen by energies that differ by less than round-off at the switch
     rng = np.random.default_rng(31)
-    m, worst = 400, 0.0
+    m = 400
     e = rng.normal(size=(m, 3)) * 10.0 ** rng.uniform(-5.0, -3.0, size=(m, 1))
     d = 10.0 ** rng.uniform(-3.0, 0.0, size=m)
     direction = rng.normal(size=(m, 3))
@@ -517,3 +593,119 @@ def test_principal_stress_is_continuous_where_a_direction_starts_to_open():
     sigma_hi = principal_state(e + (hi * span)[:, None] * direction, d, LAME, MU, A, B)[0]
     jump = np.abs(sigma_hi - sigma_lo).max(axis=1)[switching]
     assert jump.max() <= 1e-12 * (LAME + 2.0 * MU) * span[switching].max()
+
+
+def mandel_rotations(R):
+    """Mandel matrices (m, 6, 6) of the rotations R (m, 3, 3): mandel(R T R^T) = Q mandel(T)."""
+    Q = np.empty((R.shape[0], 6, 6))
+    for k in range(6):
+        T = tensor(np.eye(6)[k])
+        Q[:, :, k] = [mandel(r @ T @ r.T) for r in R]
+    return Q
+
+
+def random_rotations(rng, n):
+    Q, R = np.linalg.qr(rng.normal(size=(n, 3, 3)))
+    return Q * np.sign(np.einsum("pii->pi", R))[:, None, :]
+
+
+@pytest.mark.parametrize("n_exp", [None, 3.0])
+def test_states_with_equal_principal_strains_give_rotation_invariant_results(n_exp):
+    """Where principal strains coincide the principal directions are not unique; the response may not depend
+    on the ones the eigensolver returns."""
+    rng = np.random.default_rng(41)
+    n = 300
+    values = rng.normal(size=(n, 3)) * 2e-4 + 1e-4
+    values[:100, 1] = values[:100, 0]                        # two equal principal strains
+    values[100:200, 1:] = values[100:200, :1]                # three equal
+    values[200:, 1:] = 0.0                                   # uniaxial
+    R0, R = random_rotations(rng, n), random_rotations(rng, n)
+    eps = np.array([mandel(r @ np.diag(v) @ r.T) for r, v in zip(R0, values)])
+    eps[:30] = [mandel(np.diag(v)) for v in values[:30]]     # along the axes, with exact zeros
+    dam = 10.0 ** rng.uniform(-2.0, 0.0, size=n)
+    update = plane_updates(n_exp)[1]
+    old = np.zeros((n, 6)) if n_exp is None else random_strains(rng, n, 2e-5)
+    old[:, :3] -= old[:, :3].mean(axis=1, keepdims=True)
+    Q = mandel_rotations(R)
+    rotated = np.einsum("pij,pj->pi", Q, eps)
+    a = run(update, eps, dam, dt=CREEP_DT, strain_v_old=old)
+    b = run(update, rotated, dam, dt=CREEP_DT, strain_v_old=np.einsum("pij,pj->pi", Q, old))
+    assert np.count_nonzero(a["psi"][:, 0] > 0.0) > 100
+    scale = np.abs(a["stress"]).max()
+    for name in ("stress", "eta", "strain_v"):
+        expected = np.einsum("pij,pj->pi", Q, a[name])
+        assert np.abs(b[name] - expected).max() <= 1e-9 * np.abs(a[name]).max() + 1e-300, name
+    tangent = np.einsum("pik,pkl,pjl->pij", Q, a["tangent"].reshape(n, 6, 6), Q)
+    assert np.abs(b["tangent"].reshape(n, 6, 6) - tangent).max() <= 1e-9 * (LAME + 2.0 * MU)
+    for name in ("energy", "psi", "lam_v", "lam_c"):
+        np.testing.assert_allclose(b[name], a[name], rtol=1e-9, atol=1e-12 * scale * np.abs(eps).max())
+
+
+def test_update_rejects_arrays_it_cannot_write_or_whose_sizes_do_not_match(update):
+    n = 4
+    eps = random_strains(np.random.default_rng(42), n, 2e-4)
+    good = {name: np.zeros(n * k) for name, k in (("stress", 6), ("eta", 6), ("strain_v", 6), ("tangent", 36),
+                                                  ("energy", 1), ("psi", 1), ("lam_v", 1), ("lam_c", 2))}
+
+    def call(strain=None, **replace):
+        arrays = {**good, **replace}
+        update(eps.ravel().copy() if strain is None else strain, 1.0, np.ones(n), arrays["stress"], arrays["eta"],
+               np.zeros(n * 6), arrays["strain_v"], np.zeros(n * 6), arrays["tangent"], arrays["energy"],
+               arrays["psi"], arrays["lam_v"], arrays["lam_c"], np.zeros(n * 2))
+
+    call()
+    # a converted copy would not be written back
+    with pytest.raises(TypeError):
+        call(stress=np.zeros(n * 6, dtype=np.float32))
+    with pytest.raises(TypeError):
+        call(tangent=np.zeros(n * 72)[::2])
+    with pytest.raises(TypeError):
+        call(strain=np.zeros((n, 12))[:, :6])
+    with pytest.raises(ValueError, match="stress must hold"):
+        call(stress=np.zeros(n * 6 + 1))
+    with pytest.raises(ValueError, match="lambda_c must hold"):
+        call(lam_c=np.zeros(n * 8))
+    per_point = PrincipalCVEUpdate(lame=np.full(n + 1, LAME), shear=MU, f_t=F_T, f_s=F_S, kappa=KAPPA)
+    with pytest.raises(ValueError, match="one value per point"):
+        per_point(eps.ravel().copy(), 1.0, np.ones(n), good["stress"], good["eta"], np.zeros(n * 6),
+                  good["strain_v"], np.zeros(n * 6), good["tangent"], good["energy"], good["psi"], good["lam_v"],
+                  good["lam_c"], np.zeros(n * 2))
+
+
+def test_point_functions_reject_arrays_whose_sizes_do_not_match():
+    from femcubes.solids._principal_cve import coupled_state, principal_values
+
+    e, d = np.ones((3, 3)) * 1e-4, np.ones(3)
+    with pytest.raises(ValueError, match="6 values per point"):
+        principal_values(np.zeros(7))
+    with pytest.raises(ValueError, match="one value per point"):
+        principal_state(e, d, np.full(2, LAME), MU, A, B)
+    with pytest.raises(ValueError, match="v0 must hold"):
+        coupled_state(e, d, np.zeros((2, 3)), 1e-20, 3.0, LAME, MU, A, B)
+    start = principal_state(e, d, LAME, MU, A, B)
+    with pytest.raises(ValueError, match="start D must hold"):
+        coupled_state(e, d, np.zeros((3, 3)), 1e-20, 3.0, LAME, MU, A, B, start=(*start[:2], start[2][:2], start[3]))
+
+
+@pytest.mark.parametrize("plane_stress", [False, True])
+def test_per_point_properties_give_the_update_of_each_point(plane_stress):
+    """Per-point arrays of lame, shear, f_t and viscosity: each point is updated with its own values. (A point
+    without creep among creeping points gets its creep-only state from the reduced update, which equals the
+    elastic state of an update without creep to round-off; here all points creep.)"""
+    rng = np.random.default_rng(43)
+    sets = [(LAME, MU, F_T, creep_update(3.0)[1]), (0.5 * LAME, 1.5 * MU, 0.6 * F_T, 0.3 * creep_update(3.0)[1]),
+            (1.2 * LAME, 0.8 * MU, 0.9 * F_T, 2.0 * creep_update(3.0)[1])]
+    n = 90
+    which = rng.integers(0, len(sets), n)
+    lame, shear, f_t, viscosity = (np.array([sets[k][j] for k in which]) for j in range(4))
+    eps, old, dam = plane_states(rng, n) if plane_stress else creep_states(rng, n)
+    kwargs = dict(f_s=F_S, kappa=KAPPA, n_exp=3.0, plane_stress=plane_stress)
+    together = run(PrincipalCVEUpdate(lame=lame, shear=shear, f_t=f_t, viscosity=viscosity, **kwargs),
+                   eps, dam, dt=CREEP_DT, strain_v_old=old)
+    assert np.count_nonzero(together["psi"][:, 0] > 0.0) > 20
+    for k, (lame_k, shear_k, f_t_k, viscosity_k) in enumerate(sets):
+        sel = which == k
+        alone = run(PrincipalCVEUpdate(lame=lame_k, shear=shear_k, f_t=f_t_k, viscosity=viscosity_k, **kwargs),
+                    eps[sel], dam[sel], dt=CREEP_DT, strain_v_old=old[sel])
+        for name, value in alone.items():
+            np.testing.assert_array_equal(together[name][sel], value, err_msg=name)

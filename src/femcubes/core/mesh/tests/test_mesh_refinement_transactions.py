@@ -70,7 +70,7 @@ def test_quadrature_history_cannot_be_installed_as_a_solution_unknown(refinement
     refinement_mesh.Add_TestFunction("history", step=0)
     refinement_mesh.finalize_test_functions()
     artifacts, state = _successful_detached_state(refinement_mesh)
-    with pytest.raises(ValueError, match="must use CG or DG"):
+    with pytest.raises(ValueError, match="must use CG, DG or CG_Bubble"):
         refinement_mesh.Install_Refined_State(artifacts, state)
 
 

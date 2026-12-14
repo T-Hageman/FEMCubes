@@ -273,6 +273,84 @@ class TestFieldManagement:
         with pytest.raises(ValueError, match="quadrature_conflict.*incompatible"):
             mesh.Add_Quadrature_Field("quadrature_conflict", "Field", ())
 
+    def test_the_family_of_a_field_is_cg_unless_field_families_names_it(self, mesh_with_params):
+        mesh = mesh_with_params
+        assert not hasattr(mesh.params, "Field_Families")
+        assert mesh.Get_Field_Family("u", ("CG", "CG_Bubble")) == "CG"
+
+        mesh.params.Field_Families = {"u": "CG_Bubble"}
+        assert mesh.Get_Field_Family("u", ("CG", "CG_Bubble")) == "CG_Bubble"
+        assert mesh.Get_Field_Family("phasefield", ("CG",)) == "CG"
+
+    @pytest.mark.parametrize(
+        "field_families, message",
+        [
+            ({"u": "DG"}, r"Field_Families\['u'\] must be one of \['CG', 'CG_Bubble'\].*not 'DG'"),
+            ({"u": "Nedelec"}, r"Field_Families\['u'\] must be one of \['CG', 'CG_Bubble'\].*not 'Nedelec'"),
+            ([("u", "CG")], "Field_Families must be a dict"),
+        ],
+    )
+    def test_a_family_the_models_do_not_support_is_rejected(self, mesh_with_params, field_families, message):
+        mesh_with_params.params.Field_Families = field_families
+        with pytest.raises(ValueError, match=message):
+            mesh_with_params.Get_Field_Family("u", ("CG", "CG_Bubble"))
+
+    def test_quadrature_fields_have_no_admissible_range_by_default(self, mesh_with_params):
+        mesh = mesh_with_params
+        mesh.Add_Quadrature_Field("history", "History", ())
+
+        definition = mesh.field_definitions["history"]
+        assert definition.lower_bound is None and definition.upper_bound is None
+
+    @pytest.mark.parametrize("limits", [{"lower_bound": 0.0}, {"upper_bound": 1}, {"lower_bound": 1.0e-6, "upper_bound": 1.0}])
+    def test_a_declared_admissible_range_is_stored_with_the_definition(self, mesh_with_params, limits):
+        mesh = mesh_with_params
+        mesh.Add_Quadrature_Field("history", "History", (6, 1), **limits)
+
+        definition = mesh.field_definitions["history"]
+        assert (definition.lower_bound, definition.upper_bound) == (limits.get("lower_bound"), limits.get("upper_bound"))
+        assert all(isinstance(value, float) for value in (definition.lower_bound, definition.upper_bound) if value is not None)
+
+    @pytest.mark.parametrize(
+        "limits, message",
+        [
+            ({"lower_bound": 1.0, "upper_bound": 1.0}, "must be below"),
+            ({"lower_bound": 2.0, "upper_bound": 1.0}, "must be below"),
+            ({"lower_bound": np.inf}, "finite number"),
+            ({"upper_bound": np.nan}, "finite number"),
+            ({"lower_bound": True}, "finite number"),
+            ({"lower_bound": "0"}, "finite number"),
+        ],
+    )
+    def test_an_invalid_admissible_range_is_rejected(self, mesh_with_params, limits, message):
+        with pytest.raises(ValueError, match=message):
+            mesh_with_params.Add_Quadrature_Field("history", "History", (), **limits)
+        assert "history" not in mesh_with_params.fields
+
+    def test_an_admissible_range_is_rejected_for_nodal_fields(self):
+        with pytest.raises(ValueError, match="quadrature fields only"):
+            FieldDefinition(name="u", description="Displacement", family="CG", degree=1, lower_bound=0.0)
+
+    def test_registrations_of_one_field_combine_their_admissible_ranges(self, mesh_with_params):
+        """A limit declared by one registration applies; a limit declared twice must agree."""
+        mesh = mesh_with_params
+        field = mesh.Add_Quadrature_Field("factor", "Factor", ())
+
+        assert mesh.Add_Quadrature_Field("factor", "Factor", (), lower_bound=1.0e-6) is field
+        assert mesh.Add_Quadrature_Field("factor", "Factor", ()) is field
+        assert mesh.Add_Quadrature_Field("factor", "Factor", (), upper_bound=1.0) is field
+        assert mesh.Add_Quadrature_Field("factor", "Factor", (), lower_bound=1.0e-6, upper_bound=1.0) is field
+        definition = mesh.field_definitions["factor"]
+        assert (definition.lower_bound, definition.upper_bound) == (1.0e-6, 1.0)
+
+        with pytest.raises(ValueError, match="factor.*lower_bound=1e-06; requested 0.0"):
+            mesh.Add_Quadrature_Field("factor", "Factor", (), lower_bound=0.0)
+        mesh.Add_Quadrature_Field("narrow", "Narrow", (), upper_bound=1.0)
+        with pytest.raises(ValueError, match="must be below"):
+            mesh.Add_Quadrature_Field("narrow", "Narrow", (), lower_bound=2.0)
+        assert mesh.field_definitions["factor"] == definition
+        assert mesh.field_definitions["narrow"].lower_bound is None
+
     @pytest.mark.parametrize(
         ("field_name", "register"),
         [

@@ -38,10 +38,10 @@ POROSITY, TEMPERATURE = 0.1, -20.0
 F_S = 1.0e6
 
 
-def _build_params(failure_type="r2_2L", mode="plane strain", parent=False):
+def _build_params(failure_type="r2_voldev", mode="plane strain", parent=False):
     """PRIVATE: one 2-D solid model on a small rectangle (a phasefield field, no phase-field model)."""
     material = {"ell": 2.0, "f_s": F_S, "FailureType": failure_type, "kappa": 1.0e-6, "Inertia": False}
-    if failure_type in ("r1_DP", "r2_DP", "r2_2L_DP"):
+    if failure_type in ("r1_DP", "r2_coaxial_DP", "r2_voldev_DP"):
         material.update(DP_phi=30.0, DP_q=5.0e6)
     if parent:
         ice = IceMaterial()
@@ -113,10 +113,10 @@ def _assemble_state(params, strain_scale):
 # Equality with Solid:Cohesive_ViscoElastic
 # ----------------------------------------------------------------------
 
-@pytest.mark.parametrize("failure_type", ["r2_2L", "r2_2L_PSD", "r1", "r1_DP", "r2", "r2_DP", "r2_2L_DP"])
+@pytest.mark.parametrize("failure_type", ["r2_voldev", "r2_opening", "r1", "r1_DP", "r2_coaxial", "r2_coaxial_DP", "r2_voldev_DP"])
 @pytest.mark.parametrize("mode", ["plane strain", "true_2d", "plane stress"])
 def test_equals_the_parent_at_uniform_porosity_and_temperature(failure_type, mode):
-    if failure_type == "r2_2L_PSD" and mode == "true_2d":
+    if failure_type == "r2_opening" and mode == "true_2d":
         for parent in (False, True):
             params = _build_params(failure_type, mode, parent)
             with pytest.raises(NotImplementedError, match="true_2d"):
@@ -128,14 +128,14 @@ def test_equals_the_parent_at_uniform_porosity_and_temperature(failure_type, mod
         for parent in (False, True):
             params = _build_params(failure_type, mode, parent)
             params.t = params.dt = dt
-            params.Models["Solid"]["Strength_Ratio_Field"] = failure_type in ("r2_2L", "r2_2L_PSD")
+            params.Models["Solid"]["Strength_Ratio_Field"] = failure_type in ("r2_voldev", "r2_opening")
             states.append(_assemble_state(params, strain_scale))
         ice, reference = states
         for name, expected in reference.items():
             scale = max(np.abs(expected).max(), 1e-300)
             np.testing.assert_allclose(ice[name], expected, rtol=1e-9, atol=1e-9 * scale, err_msg=name)
         assert np.abs(reference["Plastic_Strain"]).max() > 0.0
-        assert ("StrengthRatio" in ice) == (failure_type in ("r2_2L", "r2_2L_PSD"))
+        assert ("StrengthRatio" in ice) == (failure_type in ("r2_voldev", "r2_opening"))
     assert reference["etaNorm"].max() > 0.0
 
 
@@ -212,7 +212,7 @@ def test_reads_the_mode_ii_ratio_as_the_parent():
 # Checks of the ice state
 # ----------------------------------------------------------------------
 
-@pytest.mark.parametrize(("failure_type", "f_s"), [("r2_2L", 0.2e6), ("r2_2L_DP", 0.15e6), ("r2_2L_PSD", 0.24e6)])
+@pytest.mark.parametrize(("failure_type", "f_s"), [("r2_voldev", 0.2e6), ("r2_voldev_DP", 0.15e6), ("r2_opening", 0.24e6)])
 def test_inadmissible_tensile_strength_raises_a_clear_error(failure_type, f_s):
     params = _build_params(failure_type)
     params.Materials["Ice"]["f_s"] = f_s
@@ -263,7 +263,7 @@ def test_inadmissible_points_get_a_non_finite_stress_without_an_exception():
 # ----------------------------------------------------------------------
 
 def _run_params():
-    params = _build_params("r2_2L_PSD")
+    params = _build_params("r2_opening")
     params.Lx, params.Ly = 4.0, 2.0
     params.Field_Orders.update(u=1, phasefield=1)
     params.Solution_Steps = {"u": 0, "phasefield": 1}
@@ -401,3 +401,9 @@ def test_invalid_state_raises_on_every_rank():
 
 if __name__ == "__main__" and "--mpi-check" in sys.argv:
     _run_mpi_check()
+
+
+def test_crack_frame_type_is_not_implemented_for_ice():
+    params = _build_params("r2_crack_frame", "plane strain")
+    with pytest.raises(NotImplementedError, match="r2_crack_frame"):
+        Physics(Mesh(params), params)

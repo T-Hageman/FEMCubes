@@ -15,7 +15,7 @@ def _captured_point(damage, multipliers):
     lame = youngs * poisson / (1 - poisson**2)
     kernel = CohesiveViscoElasticKernels(
         lame + shear, lame, shear, 0.0, 1.0,
-        0.4e6, 0.6e6, 1.0, 0.0, 0.6e6, 1e-3, "r2_2L", False, True,
+        0.4e6, 0.6e6, 1.0, 0.0, 0.6e6, 1e-3, "r2_voldev", False, True,
     )
     strain = np.array([-4.924764016066874e-6, 3.6693092844970836e-5,
                        0.0, 0.0, 0.0, -5.55814569949434e-6])
@@ -27,7 +27,7 @@ def _captured_point(damage, multipliers):
 
 
 @pytest.mark.parametrize("damage", [1.0, 0.9787133976526249])
-def test_split_r2_stress_respects_the_current_damaged_strength_surface(damage):
+def test_r2_voldev_stress_respects_the_current_damaged_strength_surface(damage):
     stress = _captured_point(damage, [0.0, 0.0])
     trace = stress[0] + stress[1]
     deviator = stress - trace / 2 * np.array([1, 1, 0, 0, 0, 0])
@@ -37,7 +37,7 @@ def test_split_r2_stress_respects_the_current_damaged_strength_surface(damage):
     assert strength_ratio <= damage * (1 + 1e-7)
 
 
-def test_split_r2_damaged_onset_is_independent_of_previous_trial_multipliers():
+def test_r2_voldev_damaged_onset_is_independent_of_previous_trial_multipliers():
     damage = 0.9787133976526249
     cold = _captured_point(damage, [0.0, 0.0])
     warm = _captured_point(damage, [5.02593280758852e-7, 2.616966979597312e-7])

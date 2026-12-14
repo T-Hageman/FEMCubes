@@ -201,9 +201,9 @@ def _worker_environment() -> dict[str, str]:
     )
     environment["PYTHONUNBUFFERED"] = "1"
     # One thread for OpenMP (which also threads MUMPS), for each BLAS library that may be linked
-    # (OpenBLAS, MKL, BLIS, Accelerate) and for numba
+    # (OpenBLAS, MKL, BLIS, Accelerate)
     for variable in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "BLIS_NUM_THREADS",
-                     "VECLIB_MAXIMUM_THREADS", "NUMBA_NUM_THREADS"):
+                     "VECLIB_MAXIMUM_THREADS"):
         environment[variable] = "1"
 
     # Open MPI otherwise refuses to start when a container happens to use root.

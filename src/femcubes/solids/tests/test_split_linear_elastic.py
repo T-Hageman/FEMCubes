@@ -6,6 +6,7 @@ import ufl
 from dolfinx import fem
 from mpi4py import MPI
 
+from femcubes.core.utils.maths_utils import crack_density_constant
 from femcubes.core.mesh.mesh import Mesh
 from femcubes.core.physics.physics import Physics
 from femcubes.core.solvers.time_solver import TimeSolver
@@ -136,13 +137,15 @@ def test_strength_driver_retains_linear_elastic_threshold(formulation, strain):
     params.Materials["Ice"]["PF_formulation"] = formulation
     if formulation in ("AT1", "HO-AT1"):  # history irreversibility needs AT2/HO-AT2
         params.Models["pf"]["Irreversible_Method"] = "Penalty"
+    if formulation.startswith("HO"):  # the HO variants need a quadratic phase field
+        params.Field_Orders["phasefield"] = 2
     mesh, _, model = _build(params)
     u = mesh.Get_Field("u")
     u.interpolate(lambda x: strain*x[:2])
     u.x.scatter_forward()
     model.assemble_KF(0)
     strength = 2*(14*strain)**2 / params.Materials["Ice"]["f_t"]**2
-    expected = max(strength-1, 0) if formulation in ("AT2", "HO-AT2") else 0.75*strength
+    expected = max(strength-1, 0) if formulation in ("AT2", "HO-AT2") else 2.0/crack_density_constant(formulation)*strength
     np.testing.assert_allclose(mesh.Get_Field("ElasticEnergy").x.array, expected)
 
 

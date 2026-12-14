@@ -27,17 +27,17 @@ RUNS = [
     ("fracture/cohesive_phasefield.py", ["--case", "single_edge_notched"]),
     ("fracture/cohesive_phasefield.py", ["--case", "dynamic"]),
     ("fracture/viscoelastic_fracture.py", []),
-    ("fracture/multidomain_tensile_bar.py", []),
+    ("fracture/torsion_cylinder.py", []),
+    ("fracture/multidomain_tensile_bar.py", ["--case", "at1"]),
+    ("fracture/multidomain_tensile_bar.py", ["--case", "cohesive"]),
     ("electrochemistry/corrosion_pit.py", []),
     ("electrochemistry/electrolyte_metal.py", []),
     ("electrochemistry/electrolyte_metal.py", ["--no-interface"]),
-    *[("glaciology/ice_cliffs.py", ["--case", case]) for case in
-      ("le_cohesive", "ve_cohesive", "le_split", "ve_split", "stokes", "glen")],
+    *[("glaciology/ice_cliffs.py", ["--case", case]) for case in ("le_cohesive", "ve_cohesive", "le_split", "ve_split")],
     *[("glaciology/ice_shelf_front.py", ["--case", case]) for case in ("profile", "uniform")],
     ("glaciology/shallow_ice.py", ["--case", "slope"]),
     ("glaciology/shallow_ice.py", ["--case", "flat"]),
-    *[("glaciology/tensile_ice.py", ["--case", case]) for case in
-      ("stokes", "glen", "le", "ve", "le_cohesive", "ve_cohesive")],
+    *[("glaciology/tensile_ice.py", ["--case", case]) for case in ("ve", "le", "ve_cohesive", "le_cohesive")],
 ]
 
 
@@ -57,7 +57,7 @@ def _mpirun():
 def test_example_runs_and_saves_its_figures(script, arguments, tmp_path):
     output_dir = tmp_path / "output"
     environment = {**os.environ, "MPLBACKEND": "Agg", "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1",
-                   "MKL_NUM_THREADS": "1", "NUMBA_NUM_THREADS": "1"}
+                   "MKL_NUM_THREADS": "1"}
     command = [_mpirun(), "-n", str(RANKS), sys.executable, str(EXAMPLES / script), "--quick",
                *arguments, "--output-dir", str(output_dir)]
 

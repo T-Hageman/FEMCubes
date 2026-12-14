@@ -64,6 +64,27 @@ def test_prescribed_value_respects_t_cutoff(
     assert model.get_bcs_for_field("u") is None
 
 
+def test_adjoining_windows_with_an_inexact_switching_time_hand_over(
+    boundary_model_mesh, BoundaryModel_Test_Params
+):
+    # The switching time 0.05e-3 / 1e-6 = 50.00000000000001 is not exact, while the clock after 50 steps of 1 s is
+    # exactly 50.0: the step from 50.0 must be constrained by the second window, the step ending at 50.0 by the first.
+    params = BoundaryModel_Test_Params
+    switch = 0.05e-3 / 1.0e-6
+    params.Models = {
+        "Pull": {"boundary": "left", "field": "u_y", "value": 1.0, "tmin": 0.0, "tmax": switch},
+        "Push": {"boundary": "left", "field": "u_y", "value": 0.0, "tmin": switch, "tmax": 2.0 * switch},
+    }
+    pull = PrescribedValue("Pull", params, boundary_model_mesh)
+    push = PrescribedValue("Push", params, boundary_model_mesh)
+
+    params.dt = 1.0
+    params.t = 49.0
+    assert bool(pull.get_bcs_for_field("u")) and push.get_bcs_for_field("u") is None
+    params.t = 50.0
+    assert pull.get_bcs_for_field("u") is None and bool(push.get_bcs_for_field("u"))
+
+
 def test_prescribed_value_constrains_a_subdomain_field_on_its_boundary(
     subdomain_boundary_mesh, SubdomainBoundary_Test_Params
 ):

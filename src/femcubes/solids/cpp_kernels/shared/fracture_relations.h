@@ -9,7 +9,7 @@
 // Included by the kernel that models cohesive fracture:
 //   cohesive_viscoelastic/cohesive_viscoelastic_kernels.h
 //
-// Supported failure types: r1, r1_DP, r2, r2_DP, r2_2L, r2_2L_DP, r2_2L_PSD.
+// Supported failure types: r1, r1_DP, r2_coaxial, r2_coaxial_DP, r2_voldev, r2_voldev_DP, r2_opening.
 
 #include <algorithm>
 #include <iostream>
@@ -20,7 +20,46 @@ namespace shared_kernels {
 
 /// Failure types of the cohesive potentials, as listed in error messages.
 inline const std::string SUPPORTED_FAILURE_TYPES =
-    "r1, r1_DP, r2, r2_DP, r2_2L, r2_2L_DP, r2_2L_PSD";
+    "r1, r1_DP, r2_coaxial, r2_coaxial_DP, r2_voldev, r2_voldev_DP, r2_opening";
+
+// --------------------------------------------------------------------------
+// Constants of the potentials and directions (shared by the C++ kernel and
+// the reduced update, cohesive_viscoelastic/reduced_cve.cpp)
+// --------------------------------------------------------------------------
+
+/// Regularisation of ||dev(eta)|| in F2.
+constexpr double ETA_DEV_EPS = 1.0e-10;
+/// Regularisation of ||e||^2 in the strain-aligned eigenstrain direction.
+constexpr double DIRECTION_REG = 1.0e-20;
+/// Trace penalty of the compressive branches (r1, r1_DP, r2_coaxial, r2_voldev, r2_voldev_DP).
+constexpr double COMPRESSION_PENALTY = 1.0e6;
+/// Trace penalty of the compressive branch of r2_coaxial_DP.
+constexpr double COAXIAL_DP_COMPRESSION_PENALTY = 1.0e12;
+/// Regularisation of the squared r2_coaxial_DP norm in its derivatives.
+constexpr double COAXIAL_DP_NORM_REG = 1.0e-20;
+
+/// tan of the Drucker-Prager friction angle DP_phi, given in degrees.
+inline double dp_friction_slope(double DP_phi) {
+    return std::tan(DP_phi * M_PI / 180.0);
+}
+
+/// Unit deviatoric direction used where that of the strain is ill-defined:
+/// uniaxial tension, [2,-1,-1,0,0,0]/sqrt(6), or [1,-1,0,0,0,0]/sqrt(2) in
+/// intrinsic 2-D.
+inline const Vec6& default_deviatoric_direction(bool true_2d) {
+    // Explicit return types evaluate Eigen expressions while v is alive.
+    static const Vec6 dev_default_3d = []() -> Vec6 {
+        Vec6 v; v << 2.0, -1.0, -1.0, 0.0, 0.0, 0.0;
+        return v / std::sqrt(6.0);
+    }();
+    static const Vec6 dev_default_2d = []() -> Vec6 {
+        Vec6 v = Vec6::Zero();
+        v(0) = 1.0;
+        v(1) = -1.0;
+        return v / std::sqrt(2.0);
+    }();
+    return true_2d ? dev_default_2d : dev_default_3d;
+}
 
 // --------------------------------------------------------------------------
 // Fracture strain directions (vol_dir, dev_dir, full e_dir and derivatives)
@@ -42,7 +81,7 @@ inline EigenStrainDirections compute_eta_directions(const Vec6& e,
     const Mat6& id = true_2d ? InPlaneMat() : I6();
     const double dimension = true_2d ? 2.0 : 3.0;
 
-    constexpr double reg     = 1.0e-20;
+    constexpr double reg     = DIRECTION_REG;
     // Relative threshold for the deviatoric direction: well-defined only when
     // the deviatoric component exceeds rel_eps times the total strain norm.
     constexpr double rel_eps = 1.0e-10;
@@ -70,21 +109,9 @@ inline EigenStrainDirections compute_eta_directions(const Vec6& e,
                                / (dev_e_norm * dev_e_norm * dev_e_norm);
     } else {
         // Near-hydrostatic state: deviatoric direction is ill-defined.
-        // Fall back to the uniaxial-tension deviatoric unit vector
-        // [2,-1,-1,0,0,0]^T / sqrt(6).  Derivative is zero: dev_dir is
-        // constant in this neighbourhood.
-        // Explicit return types evaluate Eigen expressions while v is alive.
-        static const Vec6 dev_default_3d = []() -> Vec6 {
-            Vec6 v; v << 2.0, -1.0, -1.0, 0.0, 0.0, 0.0;
-            return v / std::sqrt(6.0);
-        }();
-        static const Vec6 dev_default_2d = []() -> Vec6 {
-            Vec6 v = Vec6::Zero();
-            v(0) = 1.0;
-            v(1) = -1.0;
-            return v / std::sqrt(2.0);
-        }();
-        fd.dev_dir     = true_2d ? dev_default_2d : dev_default_3d;
+        // Fall back to the uniaxial-tension deviatoric unit vector.
+        // Derivative is zero: dev_dir is constant in this neighbourhood.
+        fd.dev_dir     = default_deviatoric_direction(true_2d);
         fd.ddev_dir_de = Mat6::Zero();
     }
 
@@ -98,7 +125,7 @@ inline EigenStrainDirections compute_eta_directions(const Vec6& e,
 }
 
 // --------------------------------------------------------------------------
-// Principal dyads of a strain (eigenstrain directions of "r2_2L_PSD")
+// Principal dyads of a strain (eigenstrain directions of "r2_opening")
 // --------------------------------------------------------------------------
 
 struct PrincipalDyads {
@@ -223,11 +250,11 @@ struct EtaResult {
     MatXX  d2trace_eta_dlde; // nl × 6
 };
 
-/// Two multipliers (r1, r1_DP, r2_2L, r2_2L_DP): eta = lambda_0 vol_dir + lambda_1 dev_dir.
-/// One multiplier (r2, r2_DP): eta along the full strain in tension, along
+/// Two multipliers (r1, r1_DP, r2_voldev, r2_voldev_DP): eta = lambda_0 vol_dir + lambda_1 dev_dir.
+/// One multiplier (r2_coaxial, r2_coaxial_DP): eta along the full strain in tension, along
 /// dev_dir in compression.
 ///
-/// Three multipliers select the opening-only parametrisation of "r2_2L_PSD":
+/// Three multipliers select the opening-only parametrisation of "r2_opening":
 /// eta = sum_i lambda_i n_i (x) n_i on the principal directions n_i of the
 /// strain, so that lambda >= 0 spans the positive semidefinite tensors that
 /// are coaxial with the strain.
@@ -324,7 +351,7 @@ inline F1F2Result compute_F1F2(double f_t, double f_s,
     const Mat6& dm = true_2d ? DevMat2d() : DevMat();
     const double dimension = true_2d ? 2.0 : 3.0;
 
-    constexpr double eta_dev_eps = 1.0e-10;
+    constexpr double eta_dev_eps = ETA_DEV_EPS;
 
     F1F2Result r;
 
@@ -398,24 +425,31 @@ inline double r2_deviatoric_strength_scale(double f_s, bool true_2d) {
     return true_2d ? f_s : 2.0 * f_s / std::sqrt(3.0);
 }
 
-/// Split r2 criteria: the r2 norm with independent volumetric and deviatoric
-/// cohesive multipliers.
-inline bool is_split_r2(const std::string& failureType) {
-    return failureType == "r2_2L" || failureType == "r2_2L_DP";
+/// Volumetric scale of the split r2 potentials (r2_voldev, r2_voldev_DP,
+/// r2_opening) that makes f_t their uniaxial tensile strength, for f_t < f_s.
+inline double r2_voldev_tensile_scale(double f_t, double f_s) {
+    const double tensile_to_compressive = f_t / f_s;
+    return f_t / std::sqrt(1.0 - tensile_to_compressive * tensile_to_compressive);
 }
 
-/// "r2_2L_PSD": the r2_2L potential on the opening eigenstrains
+/// Split r2 criteria: the r2 norm with independent volumetric and deviatoric
+/// cohesive multipliers.
+inline bool is_voldev(const std::string& failureType) {
+    return failureType == "r2_voldev" || failureType == "r2_voldev_DP";
+}
+
+/// "r2_opening": the r2_voldev potential on the opening eigenstrains
 /// eta = sum_i lambda_i n_i (x) n_i, lambda_i >= 0, with n_i the principal
 /// directions of the pre-cohesive strain. eta is positive semidefinite, so
 /// tr(eta) >= 0 holds for either sign of the strain trace without a penalty,
-/// and no direction can close: the strength domain is the r2_2L ellipse for
+/// and no direction can close: the strength domain is the r2_voldev ellipse for
 /// stresses whose flow direction opens every principal direction, and
 /// extends without bound towards compression.
 inline bool is_opening_only(const std::string& failureType) {
-    return failureType == "r2_2L_PSD";
+    return failureType == "r2_opening";
 }
 
-/// Onset of "r2_2L_PSD" at eta = 0, where its potential
+/// Onset of "r2_opening" at eta = 0, where its potential
 /// dam sqrt(A tr(eta)^2 + B ||dev(eta)||^2) is not differentiable. With s_i
 /// the normal stresses on the principal directions, the stress is admissible
 /// while its gauge on the cone lambda >= 0,
@@ -437,7 +471,7 @@ struct OpeningOnset {
 constexpr double R2_POTENTIAL_NORM_EPS = 1.0e-6;
 
 /// Amplitude m >= 0 of an eigenstrain m eta_hat, q(eta_hat) = 1, that makes
-/// the regularised "r2_2L_PSD" energy stationary along eta_hat:
+/// the regularised "r2_opening" energy stationary along eta_hat:
 ///   dam m / sqrt(m^2 + eps^2) + stiffness m = gauge,
 /// with gauge the stress gauge along eta_hat and stiffness = eta_hat.D.eta_hat.
 /// The left-hand side is increasing, and the root lies between
@@ -511,7 +545,7 @@ inline OpeningOnset compute_opening_onset(
 }
 
 inline bool uses_dp_compression_hardening(const std::string& failureType) {
-    return failureType == "r1_DP" || failureType == "r2_DP" || failureType == "r2_2L_DP";
+    return failureType == "r1_DP" || failureType == "r2_coaxial_DP" || failureType == "r2_voldev_DP";
 }
 
 inline void validate_dp_parameters(
@@ -534,13 +568,13 @@ inline void validate_dp_parameters(
 ///
 /// The 3-D Mandel deviatoric term gives sqrt(3)/2 times its scale in
 /// uniaxial compression, whereas intrinsic 2-D gives the scale itself.  The
-/// split r2_2L modes can additionally calibrate their independent volumetric
+/// split r2_voldev modes can additionally calibrate their independent volumetric
 /// scale so that their uniaxial tensile strength is f_t.  The one-multiplier
 /// r2 direction is strain-aligned, so its tensile response remains direction
 /// and Poisson-ratio dependent and cannot be calibrated by a scalar here.
 ///
-/// "r2_2L_PSD" uses the scales of "r2_2L". Its flow in uniaxial tension is
-/// that of "r2_2L" as long as the lateral directions open with it, which
+/// "r2_opening" uses the scales of "r2_voldev". Its flow in uniaxial tension is
+/// that of "r2_voldev" as long as the lateral directions open with it, which
 /// holds for f_t <= sqrt(2/3) f_s; f_t is then the uniaxial tensile strength.
 /// f_s only shapes the tensile part of the surface: no direction can close,
 /// so uniaxial compression does not yield.
@@ -556,20 +590,19 @@ inline R2StrengthScales compute_r2_strength_scales(
     scales.f_t_vol = f_t;
 
     if (is_opening_only(failureType) && true_2d)
-        throw std::invalid_argument("r2_2L_PSD is not available in intrinsic 2-D");
+        throw std::invalid_argument("r2_opening is not available in intrinsic 2-D");
 
-    if (is_split_r2(failureType) || is_opening_only(failureType)) {
+    if (is_voldev(failureType) || is_opening_only(failureType)) {
         const double tensile_to_compressive = f_t / f_s;
         if (!(tensile_to_compressive < 1.0))
             throw std::invalid_argument(
-                "split r2 criteria cannot match uniaxial tensile and compressive strengths "
+                "r2_voldev, r2_voldev_DP and r2_opening cannot match uniaxial tensile and compressive strengths "
                 "unless f_s is greater than f_t");
-        scales.f_t_vol = f_t / std::sqrt(
-            1.0 - tensile_to_compressive * tensile_to_compressive);
+        scales.f_t_vol = r2_voldev_tensile_scale(f_t, f_s);
         if (is_opening_only(failureType)
             && tensile_to_compressive * tensile_to_compressive > (2.0 / 3.0) * (1.0 + 1.0e-12))
             throw std::invalid_argument(
-                "r2_2L_PSD requires f_t <= sqrt(2/3) f_s for f_t to be the uniaxial tensile strength");
+                "r2_opening requires f_t <= sqrt(2/3) f_s for f_t to be the uniaxial tensile strength");
     }
 
     return scales;
@@ -591,7 +624,7 @@ inline FailureSurfaceResult compute_failure_surface(
     const Mat6& dm       = true_2d ? DevMat2d() : DevMat();
     const double dimension = true_2d ? 2.0 : 3.0;
     const F1F2Result h   = compute_F1F2(f_t, f_s, eta, total_strain, true_2d);
-    const double tan_phi = std::tan(DP_phi * M_PI / 180.0);
+    const double tan_phi = dp_friction_slope(DP_phi);
     const std::string& ft = failureType;
 
     FailureSurfaceResult r;
@@ -604,9 +637,9 @@ inline FailureSurfaceResult compute_failure_surface(
             r.dF_deta_regular = (dam * h.dF1 + dam * h.dF2).transpose();
             r.F_damage = h.F1 + h.F2;
         } else {
-            r.F        = -1.0e6 * h.F1 + dam * h.F2;
+            r.F        = -COMPRESSION_PENALTY * h.F1 + dam * h.F2;
             r.dF_deta_regular = (dam * h.dF2).transpose();
-            r.dF_penalty_dtrace = -1.0e6 * f_t / dimension;
+            r.dF_penalty_dtrace = -COMPRESSION_PENALTY * f_t / dimension;
             r.F_damage = h.F2;
         }
         r.dF_deta = r.dF_deta_regular
@@ -615,13 +648,13 @@ inline FailureSurfaceResult compute_failure_surface(
         return r;
     }
 
-    if (ft == "r2" || is_split_r2(ft) || is_opening_only(ft)) {
+    if (ft == "r2_coaxial" || is_voldev(ft) || is_opening_only(ft)) {
         const R2StrengthScales strengths = compute_r2_strength_scales(f_t, f_s, ft, true_2d);
         const F1F2Result r2_h = compute_F1F2(strengths.f_t_vol, strengths.f_s_dev, eta, total_strain, true_2d);
         bool AddPenalty = false;
         double F1Copy;
         Vec6 dF1Copy;
-        // "r2_2L_PSD" keeps eta positive semidefinite through its
+        // "r2_opening" keeps eta positive semidefinite through its
         // eigenstrain directions (compute_eta), so that one potential holds
         // for both signs of the strain trace and no penalty is needed.
         if (r2_h.F1S<0 && !is_opening_only(ft)){
@@ -635,11 +668,11 @@ inline FailureSurfaceResult compute_failure_surface(
         
         // Form F2^2 directly. Regularising F2 before squaring makes the
         // deviatoric curvature vanish at eta_dev = 0, which destabilises
-        // r2_2L's independent deviatoric multiplier.
+        // r2_voldev's independent deviatoric multiplier.
         double deviatoric_strength = strengths.f_s_dev;
         Vec6 d_deviatoric_strength_deta = Vec6::Zero();
         Vec6 d_deviatoric_strength_dstrain = Vec6::Zero();
-        if (ft == "r2_2L_DP" && r2_h.F1S < 0.0) {
+        if (ft == "r2_voldev_DP" && r2_h.F1S < 0.0) {
             // Keep branch selection on the pre-cohesive strain so eta cannot
             // switch off its own compression penalty. Confinement itself is
             // the pressure reconstructed from the elastic strain e - eta.
@@ -692,19 +725,19 @@ inline FailureSurfaceResult compute_failure_surface(
                          * d_deviatoric_strength_dstrain.transpose();
         }
 
-        if (AddPenalty){ // add penalty term for 2L version
-            r.F        += -1.0e6 * r2_h.F1;
-            r.dF_penalty_dtrace = -1.0e6 * strengths.f_t_vol / dimension;
+        if (AddPenalty){ // add penalty term for r2_voldev
+            r.F        += -COMPRESSION_PENALTY * r2_h.F1;
+            r.dF_penalty_dtrace = -COMPRESSION_PENALTY * strengths.f_t_vol / dimension;
         }
         r.dF_deta = r.dF_deta_regular
                   + r.dF_penalty_dtrace * iv.transpose();
         return r;
     }
 
-    if (ft == "r2_DP") {
+    if (ft == "r2_coaxial_DP") {
         if (h.F1S > 0.0) {
             double norm_F = std::sqrt(h.F1*h.F1 + h.F2*h.F2);
-            double norm_F_reg = std::sqrt(h.F1*h.F1 + h.F2*h.F2 + 1.0e-20);
+            double norm_F_reg = std::sqrt(h.F1*h.F1 + h.F2*h.F2 + COAXIAL_DP_NORM_REG);
             r.F         = dam * norm_F;
             r.F_damage  = norm_F;
             r.dF_deta_regular = (dam / norm_F_reg * (h.F1*h.dF1 + h.F2*h.dF2)).transpose();
@@ -715,10 +748,10 @@ inline FailureSurfaceResult compute_failure_surface(
             );
         } else {
             double q_dp = std::min(f_s - bulk * tan_phi * h.F1S, DP_q);
-            r.F         = -1.0e12 * h.F1 + dam * q_dp * h.F2_shape;
+            r.F         = -COAXIAL_DP_COMPRESSION_PENALTY * h.F1 + dam * q_dp * h.F2_shape;
             r.F_damage  = q_dp * h.F2_shape;
             r.dF_deta_regular = (dam * q_dp * h.dF2_shape).transpose();
-            r.dF_penalty_dtrace = -1.0e12 * f_t / dimension;
+            r.dF_penalty_dtrace = -COAXIAL_DP_COMPRESSION_PENALTY * f_t / dimension;
             r.ddF_deta2 = dam * q_dp * h.ddF2_shape;
             if (q_dp < DP_q)
                 r.ddF_detade = -(dam * bulk * tan_phi) * (h.dF2_shape * iv.transpose());
@@ -736,9 +769,9 @@ inline FailureSurfaceResult compute_failure_surface(
             r.ddF_deta2 = 0.0 * h.ddF2; // note: using h.ddF2 as a convenient zero matrix
             r.F_damage = h.F1;
         } else {
-            r.F        = -1.0e6 * h.F1;
+            r.F        = -COMPRESSION_PENALTY * h.F1;
             r.dF_deta_regular = Eigen::Matrix<double, 1, 6>::Zero();
-            r.dF_penalty_dtrace = -1.0e6 * f_t / dimension;
+            r.dF_penalty_dtrace = -COMPRESSION_PENALTY * f_t / dimension;
             r.ddF_deta2 = 0.0 * h.ddF2; // note: using h.ddF2 as a convenient zero matrix
             r.F_damage = 0.0 * h.F1;
         }
@@ -773,22 +806,22 @@ inline FailureSurfaceResult compute_failure_surface(
 // Number of cohesive multipliers for a given failure type
 // --------------------------------------------------------------------------
 
-/// Return 3 for the principal-direction type (r2_2L_PSD), 2 for split
-/// volumetric/deviatoric failure types (r1, r1_DP, r2_2L, r2_2L_DP), and 1
-/// for single-multiplier types (r2, r2_DP). Unknown types are rejected.
+/// Return 3 for the principal-direction type (r2_opening), 2 for split
+/// volumetric/deviatoric failure types (r1, r1_DP, r2_voldev, r2_voldev_DP), and 1
+/// for single-multiplier types (r2_coaxial, r2_coaxial_DP). Unknown types are rejected.
 inline int get_cohesive_num_lambdas(const std::string& failureType) {
     if (is_opening_only(failureType))
         return 3;
-    if (failureType == "r1" || failureType == "r1_DP" || is_split_r2(failureType))
+    if (failureType == "r1" || failureType == "r1_DP" || is_voldev(failureType))
         return 2;
-    if (failureType == "r2" || failureType == "r2_DP")
+    if (failureType == "r2_coaxial" || failureType == "r2_coaxial_DP")
         return 1;
     throw std::invalid_argument(
         "Unknown FailureType '" + failureType + "'; supported: " + SUPPORTED_FAILURE_TYPES);
 }
 
 /// Multiplier values stored per integration point in the cohesive multiplier
-/// fields: two for the one- and two-multiplier types, three for "r2_2L_PSD".
+/// fields: two for the one- and two-multiplier types, three for "r2_opening".
 inline int cohesive_multiplier_slots(const std::string& failureType) {
     return std::max(2, get_cohesive_num_lambdas(failureType));
 }

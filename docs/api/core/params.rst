@@ -13,8 +13,49 @@ Most examples define a small subclass that sets class attributes for:
 * material data in ``Materials``
 * configured models in ``Models`` and ``ModelNames``
 * staggered solve structure in ``Solution_Steps`` and ``Field_Orders``
+  (and, optionally, ``Field_Families``)
 * time-integration settings such as ``start_time``, ``end_time``, and
   ``dt``
+
+Quadrature Degree
+-----------------
+
+``Quadrature_Degree`` (default 4) is the degree of the one quadrature rule
+of all integration: every term of every weak form, the global measures, and
+the points at which quadrature fields (stresses, internal variables, history
+fields) hold their values.  It is not only the degree of the point-wise
+fields.  The default integrates products of two quadratic functions, such as
+P2 mass terms, exactly on straight simplices.  See "Quadrature" in
+:doc:`mesh`.
+
+Field Families
+--------------
+
+``Field_Families`` (optional) maps field names to finite-element families,
+as ``Field_Orders`` maps them to orders; a field it does not name is
+continuous Lagrange, ``"CG"``.  Several models may register the same field,
+e.g. a solid and a pore-pressure model both register the displacement
+``u``, and the mesh accepts a second registration only with the same
+family, order and shape.  One global entry per field therefore keeps the
+models in agreement: each reads the family of the field when it registers
+it (:meth:`Mesh.Get_Field_Family
+<femcubes.core.mesh._mesh_dofs._MeshDOFs.Get_Field_Family>`).
+
+The displacement-based solid models (linear elastic, viscoelastic and
+cohesive, and the glaciology models derived from them) and the pore-pressure
+model read it for the displacement ``u``, and register its velocity,
+acceleration and committed values in the same space.  They accept ``"CG"``
+and ``"CG_Bubble"``, the quadratic Lagrange space
+enriched with bubbles (order 2 only, see "Bubble-enriched fields" in
+:doc:`mesh`)::
+
+    Field_Orders = {"u": 2}
+    Field_Families = {"u": "CG_Bubble"}
+
+A family a model does not support for the field raises ``ValueError`` when
+the model is created, as does ``"CG_Bubble"`` with an order other than 2.
+The families of all other fields are fixed by their models; entries for
+them are not read.
 
 Gravity Direction
 -----------------

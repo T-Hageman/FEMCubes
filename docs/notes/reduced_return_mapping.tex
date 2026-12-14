@@ -34,8 +34,10 @@ isotropic, and all strain directions in the model are built from the volumetric 
 parts of the strain. As a result, the stress, the creep strain and the fracture eigenstrain all
 lie in a plane spanned by two fixed directions. Most integration points then need no iteration
 at all, and the remaining points solve a system of two or three equations. This gives the same
-answer as the kernel, but at a cost of about $0.25$--$0.5\,\mu$s per point and call instead of
-$12$--$15\,\mu$s. The reference implementation is \texttt{src/femcubes/solids/\_reduced\_cve.py}.
+answer as the kernel, but at a cost of $0.2$--$1\,\mu$s per point and call ($2$--$5\,\mu$s in plane
+stress) instead of $12$--$15\,\mu$s. It is implemented in C++, in
+\texttt{src/femcubes/solids/cpp\_kernels/cohesive\_viscoelastic/reduced\_cve.cpp}, with its Python
+interface in \texttt{src/femcubes/solids/\_reduced\_cve.py}.
 
 \section{The local problem}
 
@@ -291,7 +293,10 @@ stiffness for every failure type.
 In plane stress the out-of-plane strain $e_{zz}$ is an additional unknown, set by
 $\sigma_{zz}=0$. Since $\sigma_{zz}$ increases with $e_{zz}$, a safeguarded scalar Newton method
 is used per point: Newton steps with $\mathrm{d}\sigma_{zz}/\mathrm{d}e_{zz}$ from the tangent,
-inside a bracket of known signs, with bisection when a step leaves it. It starts from the elastic
+inside a bracket of known signs, with bisection when a step leaves it or, once the bracket holds
+a sign change, when a step is longer than half the step before the last. This prevents
+a two-cycle across a kink of $\sigma_{zz}(e_{zz})$ (a change of the active branch), in which
+Newton steps from either side land near the other side and the bracket shrinks only slowly. It starts from the elastic
 plane-stress strain, so elastic points need no iteration. Each evaluation is the reduced
 three-dimensional update above. The solved $e_{zz}$ is returned, and the tangent is condensed as
 in the kernel,
@@ -331,10 +336,17 @@ satisfies both to round-off.
 
 In coupled simulations (fine plate with hole, \texttt{r2\_2L}), the reduced update reproduces the
 kernel's load--displacement response to about $10^{-7}$ of the peak force, with the same time
-steps, failed steps and crack. It costs $0.24\,\mu$s per point and call in two dimensions and
-$0.47\,\mu$s in plane stress, against $11.5$--$15\,\mu$s for the kernel. The run times drop by
-factors of $5.6$ (intrinsic two dimensions), $6.4$ (plane strain) and $6.7$ (plane stress); the
-remaining time is mostly the linear solves. On a coarser plate, the other failure types that
+steps, failed steps and crack. In these runs its first implementation (numba) cost
+$0.24\,\mu$s per point and call in two dimensions and $0.47\,\mu$s in plane stress, against
+$11.5$--$15\,\mu$s for the kernel, and the run times dropped by factors of $5.6$ (intrinsic two
+dimensions), $6.4$ (plane strain) and $6.7$ (plane stress); the remaining time was mostly the
+linear solves. The C++ implementation is about twice as fast as the numba one. In the notched ice
+block of the \texttt{tensile\_ice} example with Glen creep at every point (\texttt{r2\_voldev},
+plane strain, four MPI ranks, up to the failure of the block) it costs $0.76\,\mu$s per point and
+call against $1.46\,\mu$s, with the same time steps and Newton iterations and global measures that
+agree to $10^{-10}$; in plane stress it costs $2.1\,\mu$s. At random creeping and cracking states
+it costs $0.8\,\mu$s in two dimensions and plane strain, where the kernel started from its own
+solution takes $12$--$13\,\mu$s. On a coarser plate, the other failure types that
 crack in this test (\texttt{r1}, \texttt{r1\_DP}, \texttt{r2}, \texttt{r2\_DP},
 \texttt{r2\_2L\_DP}) also reproduce the kernel, with the same time steps, failed steps and crack
 length and a load--displacement response within $3\cdot10^{-7}$ of the peak force.

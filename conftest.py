@@ -1,29 +1,8 @@
 """Project-wide pytest configuration."""
 
-import warnings
+import pytest
 
-from numba.core.errors import NumbaPerformanceWarning
-# numba is still used in femcubes.core.utils.maths_utils; this filter
-# suppresses the "faster on contiguous arrays" noise it emits during tests.
-
-
-def _suppress_numba_matmul_warning() -> None:
-    """Apply the targeted Numba matmul performance-warning filter."""
-    warnings.filterwarnings(
-        "ignore",
-        message=r".*faster on contiguous arrays.*",
-        category=NumbaPerformanceWarning,
-    )
-
-
-def pytest_configure(config):
-    """Apply project-wide warning filters once pytest is configured."""
-    _suppress_numba_matmul_warning()
-
-
-def pytest_runtest_setup(item):
-    """Re-apply warning filters after pytest resets per-test warning state."""
-    _suppress_numba_matmul_warning()
+from femcubes.core.params_template import ParamsTemplate
 
 
 def pytest_collection_modifyitems(session, config, items):
@@ -31,3 +10,18 @@ def pytest_collection_modifyitems(session, config, items):
     items.sort(
         key=lambda item: 0 if item.get_closest_marker("full_model") is not None else 1
     )
+
+
+@pytest.fixture(autouse=True)
+def _own_default_output_dir(tmp_path, monkeypatch):
+    """Give every test its own default output folder, inside its pytest ``tmp_path``.
+
+    Without it, every test that does not set ``output_dir`` writes to the
+    default ``Results`` folder of the working directory, which tests running
+    in parallel share (one resets or appends to another's time history). The
+    folder is created only when a test writes output, and pytest removes it
+    with the test's ``tmp_path`` (see ``tmp_path_retention_policy`` in
+    ``pyproject.toml``: only the folders of failed tests of the last run are
+    kept). Tests that set ``output_dir`` keep theirs.
+    """
+    monkeypatch.setattr(ParamsTemplate, "output_dir", str(tmp_path / "femcubes_output"))

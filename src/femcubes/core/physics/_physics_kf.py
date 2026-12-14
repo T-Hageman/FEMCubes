@@ -725,11 +725,10 @@ class _PhysicsKF:
         return isinstance(compiled, (list, tuple))
 
     def _compile_step_form(self, step: int, role: str, ufl_form):
-        """PRIVATE: Compile a step form, split into field blocks for monolithic steps."""
-        entity_maps = self.mesh.get_entity_maps() or None
+        """PRIVATE: Compile a step form with ``mesh.Compile_Form``, split into field blocks for monolithic steps."""
         block_layout = self.mesh.mixed_spaces.get(step)
         if block_layout is None:
-            return fem.form(ufl_form, entity_maps=entity_maps)
+            return self.mesh.Compile_Form(ufl_form)
 
         field_names = block_layout["field_names"]
         blocks = self.mesh.Add_Global_Field_Placeholders(ufl.extract_blocks(ufl_form), step, role)
@@ -743,7 +742,7 @@ class _PhysicsKF:
                 f"contribution for field(s) {missing}. Every field of a monolithic step "
                 "needs its own equation."
             )
-        return fem.form(blocks, entity_maps=entity_maps)
+        return self.mesh.Compile_Form(blocks)
 
     def _assemble_new_vector(self, F_compiled) -> PETSc.Vec:
         """PRIVATE: Allocate and assemble a residual vector for plain or block forms."""

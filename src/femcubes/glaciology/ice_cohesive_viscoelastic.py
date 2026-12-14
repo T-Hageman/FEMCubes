@@ -39,7 +39,8 @@ class IceCohesiveViscoElastic(Cohesive_ViscoElastic):
     material constants as in :doc:`../solids/cohesive_viscoelastic`. Supports
     2-D (plane strain, ``plane_stress`` or ``true_2d``) and 3-D, with every
     failure type of :doc:`../solids/cohesive_viscoelastic`, including the
-    opening-only criterion ``r2_2L_PSD`` (not with ``true_2d``). Couples to
+    opening-only criterion ``r2_opening`` (not with ``true_2d``) and except
+    ``r2_crack_frame`` (``NotImplementedError``). Couples to
     :doc:`ice_phasefield` (or :doc:`../solids/phase_field`) through
     ``PsiField``; a model providing ``phasefield`` is required.
 
@@ -90,7 +91,7 @@ class IceCohesiveViscoElastic(Cohesive_ViscoElastic):
       ``Shear``, ``Creep_Stress_Scale`` and ``TensileStrength`` are
       interpolated from the current ``poros`` and ``T``; then the local
       update of :doc:`../solids/cohesive_viscoelastic` (reduced form, and
-      principal space for ``r2_2L_PSD``) with these properties at every
+      principal space for ``r2_opening``) with these properties at every
       point. Points at which the reduced update does not converge are
       recomputed by the C++ kernel of
       :doc:`../solids/cohesive_viscoelastic_kernel` with the same per-point
@@ -101,9 +102,9 @@ class IceCohesiveViscoElastic(Cohesive_ViscoElastic):
       ``true_2d``. The Glen exponent is :math:`n = 3`.
     * **Checks**, on all ranks together before every assembly, raising the
       same ``ValueError`` on every rank: ``poros`` in :math:`[0, 1)`, ``T``
-      at most 0 °C, and :math:`f_t` positive, below ``f_s`` for ``r2_2L``
-      and ``r2_2L_DP``, and at most :math:`\sqrt{2/3}\,f_s` for
-      ``r2_2L_PSD``. At the first assembly a warning is given if ``T`` is
+      at most 0 °C, and :math:`f_t` positive, below ``f_s`` for ``r2_voldev``
+      and ``r2_voldev_DP``, and at most :math:`\sqrt{2/3}\,f_s` for
+      ``r2_opening``. At the first assembly a warning is given if ``T`` is
       0 °C everywhere (probably never set). A point with inadmissible
       properties gets a non-finite stress instead of an exception.
     * ``Gc`` and ``GcII`` are not the toughness, which is :math:`G_c(p,T)`
@@ -137,7 +138,7 @@ class IceCohesiveViscoElastic(Cohesive_ViscoElastic):
                 "Ice": {
                     "ell": 10.0,             # REQUIRED: phase-field length scale (m); used by the phase-field model
                     "f_s": 1.5e6,            # REQUIRED: shear / compressive strength (Pa)
-                    "FailureType": "r2_2L_PSD",  # OPTIONAL (default "r1"): strength surface, see Cohesive_ViscoElastic
+                    "FailureType": "r2_opening",  # OPTIONAL (default "r1"): strength surface, see Cohesive_ViscoElastic
                     "DP_phi": 0.0,           # OPTIONAL (default 0.0): friction angle of the DP types (deg)
                     "DP_q": 1.5e6,           # OPTIONAL (default f_s): confined strength cap of the DP types (Pa)
                     "kappa": 1.0e-6,         # OPTIONAL (default 1e-3): residual degradation (-)
@@ -154,7 +155,7 @@ class IceCohesiveViscoElastic(Cohesive_ViscoElastic):
                     "plane_stress": False,            # OPTIONAL (default False): 2-D plane stress
                     "true_2d": False,                 # OPTIONAL (default False): intrinsic 2-D law, not with plane_stress
                     "consistent_stiffness": True,     # OPTIONAL (default True): algorithmic tangent, else elastic stiffness
-                    "Strength_Ratio_Field": False,    # OPTIONAL (default False): keep StrengthRatio; r2_2L / r2_2L_PSD only
+                    "Strength_Ratio_Field": False,    # OPTIONAL (default False): keep StrengthRatio; r2_voldev / r2_opening only
                     "Eta_Active_Threshold": 1.0e-8,   # OPTIONAL (default 1e-8): threshold of Eta_Active_Area (-)
                     "domain": "domain",               # OPTIONAL (default "domain", the full mesh): domain group
                 },
@@ -226,6 +227,8 @@ class IceCohesiveViscoElastic(Cohesive_ViscoElastic):
 
     def _build_update(self, mesh: Mesh):
         """PRIVATE: the update of Solid:Cohesive_ViscoElastic with per-point properties."""
+        if self.failureType == "r2_crack_frame":
+            raise NotImplementedError(f'FailureType "r2_crack_frame" is not implemented for {self.MODEL_TYPE}.')
         return _IceCohesiveUpdate(
             failure_type=self.failureType, f_s=self.f_s, kappa=self.kappa, n_exp=self.plastic_n,
             G2_over_G1=self.GcII / self.Gc, DP_phi=self.DP_phi, DP_q=self.DP_q,
@@ -257,19 +260,19 @@ class _IceCohesiveUpdate:
     parameter, shear modulus, creep stress scale and tensile strength.
 
     Called like the C++ kernel, after ``set_properties``. Builds the reduced update (or, for
-    "r2_2L_PSD", the principal-space update) of these properties; the points the reduced update
+    "r2_opening", the principal-space update) of these properties; the points the reduced update
     does not converge at are recomputed by the variable-property C++ kernel. Points with
     inadmissible properties are computed with admissible stand-ins and get a non-finite stress,
     so that no exception is raised on one rank only."""
 
     def __init__(self, *, failure_type, f_s, kappa, n_exp, G2_over_G1, DP_phi, DP_q, plane_stress, true_2d):
-        if failure_type == "r2_2L_PSD" and true_2d:
-            raise NotImplementedError("r2_2L_PSD is not implemented for true_2d.")
+        if failure_type == "r2_opening" and true_2d:
+            raise NotImplementedError("r2_opening is not implemented for true_2d.")
         self.failure_type, self.f_s, self.kappa, self.n_exp = failure_type, float(f_s), kappa, n_exp
         self.G2_over_G1, self.DP_phi, self.DP_q = G2_over_G1, DP_phi, DP_q
         self.plane_stress, self.true_2d = plane_stress, true_2d
         self.fallback = None
-        if failure_type != "r2_2L_PSD":
+        if failure_type != "r2_opening":
             self.fallback = _CVEVariablePropsKernels(n_exp, f_s, G2_over_G1, DP_phi, DP_q, kappa, failure_type,
                                                      plane_stress, true_2d)
         # reject inadmissible constants (f_s, kappa, DP parameters) now, with admissible stand-in properties
@@ -296,7 +299,7 @@ class _IceCohesiveUpdate:
 
     def _update_for(self, lame, shear, viscosity, f_t):
         """PRIVATE: the update of these per-point properties."""
-        if self.failure_type == "r2_2L_PSD":
+        if self.failure_type == "r2_opening":
             return PrincipalCVEUpdate(lame=lame, shear=shear, f_t=f_t, f_s=self.f_s, kappa=self.kappa,
                                       viscosity=viscosity, n_exp=self.n_exp, plane_stress=self.plane_stress)
         material = ReducedCVEMaterial.from_model_constants(

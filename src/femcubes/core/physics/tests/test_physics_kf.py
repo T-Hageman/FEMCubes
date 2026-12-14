@@ -566,7 +566,7 @@ class TestPhysicsKFWhiteBoxEdgeCases:
                 "step_fields": {0: ["u"]},
                 "fields": {"u": object()},
                 "mixed_spaces": {0: None},
-                "get_entity_maps": lambda self: [],
+                "Compile_Form": lambda self, form: form,
                 "Is_Global_Field": lambda self, name: False,
             },
         )()

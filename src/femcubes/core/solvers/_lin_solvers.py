@@ -401,7 +401,9 @@ class _LinSolvers:
         The monolithic assembled matrix is split into one block per logical
         field registered for ``step`` (e.g. displacement and pressure for a
         coupled Biot step). Coercive diagonal blocks are preconditioned by
-        GAMG. General mixed systems use an additive block approximation;
+        GAMG. General mixed systems combine the blocks multiplicatively
+        (block Gauss-Seidel), which accounts for the coupling of each
+        field to the fields before it;
         multiplier systems use a full Schur factorization so a zero
         multiplier diagonal is never passed to GAMG.
 
@@ -453,9 +455,13 @@ class _LinSolvers:
                 pc.setFieldSplitSchurFactType(PETSc.PC.SchurFactType.FULL)
                 pc.setFieldSplitSchurPreType(PETSc.PC.SchurPreType.SELFP)
             else:
-                # Independent GAMG corrections are effective for mixed
-                # systems whose diagonal blocks are themselves coercive.
-                pc.setFieldSplitType(PETSc.PC.CompositeType.ADDITIVE)
+                # Block Gauss-Seidel: each field is corrected with the updated
+                # residual of the fields before it. Independent (additive)
+                # corrections ignore the coupling between the fields, and
+                # converge slowly or not at all when it is strong, as for the
+                # penalty that ties the auxiliary gradient of the higher-order
+                # phase field to the phase field.
+                pc.setFieldSplitType(PETSc.PC.CompositeType.MULTIPLICATIVE)
 
             for fname, is_field in field_iss:
                 pc.setFieldSplitIS((fname, is_field))

@@ -7,6 +7,9 @@ from typing import Any, Dict
 import ufl
 from dolfinx import fem
 
+#: Degree of the quadrature rule of a mesh whose parameters do not set ``Quadrature_Degree``.
+DEFAULT_QUADRATURE_DEGREE = 4
+
 
 class _MeshBase:
     """Root mix-in that stores the parameter object and the DOLFINx mesh.
@@ -49,6 +52,45 @@ class _MeshBase:
         by 2 pi for the full revolution).
         """
         return bool(getattr(self.params, "Axisymmetric", False))
+
+    @property
+    def quadrature_degree(self) -> int:
+        """Degree of the one quadrature rule of all integration on this mesh (``params.Quadrature_Degree``, default 4).
+
+        Every measure the mesh hands out integrates with the default Basix
+        rule of this degree, and the quadrature fields hold their values at
+        the points of the same rule, so all terms of all weak forms, and
+        each residual and its tangent, are evaluated at the same points.
+
+        Raises
+        ------
+        ValueError
+            If ``Quadrature_Degree`` is not a positive integer.
+        """
+        degree = getattr(self.params, "Quadrature_Degree", DEFAULT_QUADRATURE_DEGREE)
+        if isinstance(degree, bool) or not isinstance(degree, int) or degree < 1:
+            raise ValueError(f"Quadrature_Degree must be a positive integer, not {degree!r}.")
+        return degree
+
+    def Get_Measure(self, integral_type: str, mesh=None, subdomain_data=None):
+        """Return a UFL measure (``"dx"``, ``"ds"`` or ``"dS"``) that integrates with the mesh's quadrature rule.
+
+        The building block of the mesh's integrators. Models should use
+        those (:meth:`Get_Domain_Integrator`, :meth:`Get_Field_Boundary_Integrator`,
+        :meth:`Get_Interior_Facet_Integrator`), which add the subdomain
+        restriction and the axisymmetric weight; this one is for measures
+        they do not cover, e.g. on a submesh (``mesh``) or over facets
+        given as ``subdomain_data``. It carries no axisymmetric weight.
+
+        The measure carries the degree as UFL metadata. Calling a measure
+        with ``metadata=``, ``degree=`` or ``scheme=`` replaces its whole
+        metadata in UFL, so a term that needs another Basix scheme of the
+        same degree (e.g. one with positive weights) declares both:
+        ``dx(degree=mesh.quadrature_degree, scheme="Gauss-Jacobi")``.
+        """
+        metadata = {"quadrature_degree": self.quadrature_degree}
+        return ufl.Measure(integral_type, domain=self.mesh if mesh is None else mesh, subdomain_data=subdomain_data,
+                           metadata=metadata)
 
     def Get_Integration_Weight(self, domain=None):
         """Return the integration weight: the radius ``x[0]`` of ``domain`` (default: the mesh) if axisymmetric, else 1."""

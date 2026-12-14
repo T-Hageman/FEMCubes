@@ -414,6 +414,74 @@ class TestTimeSolverPublicApi:
         assert solver.Check_Step_Validity() is True
         assert "within target" in capsys.readouterr().out
 
+    @staticmethod
+    def _large_step_solver(dt, crack, eta, **keys):
+        """A solver with the Measure control on CrackChange (target 0.1) and, by default, EtaChange (target 0.01)
+        for steps longer than 0.1."""
+        params = _make_params()
+        params.dt = dt
+        params.TimeStepControl = {"Type": "Measure", "Measure": "CrackChange", "Target_Change": 0.1, "dt_min": 1.0e-3,
+                                  **(keys if keys else {"Large_Step_Measure": "EtaChange",
+                                                        "Large_Step_Target_Change": 0.01, "Large_Step_dt": 0.1})}
+        params.Global_Measures = {"CrackChange": crack, "EtaChange": eta}
+        return TimeSolver(params, _PhysicsStub())
+
+    def test_large_step_measure_cuts_a_large_step(self, capsys):
+        solver = self._large_step_solver(dt=0.4, crack=0.05, eta=0.02)
+
+        assert solver.Check_Step_Validity() is False
+        assert solver.params.dt == pytest.approx(0.2)
+        out = capsys.readouterr().out
+        assert "EtaChange" in out and "CrackChange" not in out
+
+    @pytest.mark.parametrize("dt", [0.1, 0.05])
+    def test_large_step_measure_is_ignored_at_or_below_the_bound(self, dt, capsys):
+        solver = self._large_step_solver(dt=dt, crack=0.05, eta=1.0)
+
+        assert solver.Check_Step_Validity() is True
+        assert solver.params.dt == dt
+        assert "EtaChange" not in capsys.readouterr().out
+
+    def test_main_measure_still_cuts_small_steps(self):
+        solver = self._large_step_solver(dt=0.05, crack=0.3, eta=1.0)
+
+        assert solver.Check_Step_Validity() is False
+        assert solver.params.dt == pytest.approx(0.025)
+
+    def test_both_measures_exceeded_cut_once_and_are_named(self, capsys):
+        solver = self._large_step_solver(dt=0.4, crack=0.3, eta=0.02)
+
+        assert solver.Check_Step_Validity() is False
+        assert solver.params.dt == pytest.approx(0.2)
+        out = capsys.readouterr().out
+        assert "due to CrackChange" in out and "due to EtaChange" in out
+
+    @pytest.mark.parametrize("keys, match", [
+        ({"Large_Step_Measure": "EtaChange"}, "all of"),
+        ({"Large_Step_Measure": "EtaChange", "Large_Step_Target_Change": 0.01}, "all of"),
+        ({"Large_Step_Target_Change": 0.01, "Large_Step_dt": 0.1}, "all of"),
+        ({"Large_Step_Measure": "EtaChange", "Large_Step_Target_Change": 0.01, "Large_Step_dt": 0.0}, "positive"),
+        ({"Large_Step_Measure": "EtaChange", "Large_Step_Target_Change": 0.01, "Large_Step_dt": -1.0}, "positive"),
+        ({"Large_Step_Measure": "Eta_Change", "Large_Step_Target_Change": 0.01, "Large_Step_dt": 1.0}, "not a global measure"),
+    ])
+    def test_large_step_settings_are_validated(self, keys, match):
+        # rejected at every step, also one below the bound and one at dt_min, where the large-step measure is not used
+        for dt in (0.4, 0.05, 1.0e-3):
+            solver = self._large_step_solver(dt=dt, crack=0.0, eta=0.0, **keys)
+            with pytest.raises(ValueError, match=match):
+                solver.Check_Step_Validity()
+
+    def test_measure_without_large_step_keys_ignores_other_measures(self, capsys):
+        params = _make_params()
+        params.dt = 0.4
+        params.TimeStepControl = {"Type": "Measure", "Measure": "CrackChange", "Target_Change": 0.1, "dt_min": 1.0e-3}
+        params.Global_Measures = {"CrackChange": 0.05, "EtaChange": 1.0}
+        solver = TimeSolver(params, _PhysicsStub())
+
+        assert solver.Check_Step_Validity() is True
+        assert solver.params.dt == 0.4
+        assert capsys.readouterr().out.strip() == "Step valid with CrackChange = 5.0000e-02 within target 1.0000e-01"
+
     def test_run_advances_time_commits_and_writes_outputs(self):
         params = _make_params()
         params.start_time = 0.0
@@ -885,3 +953,75 @@ class TestTimeSolverPublicApi:
         assert abort_comm.abort_code == 1
         assert "Time step already at minimum" in output
         assert physics.reset_calls == 0
+
+
+class _PlotDueMeshStub(_MeshStub):
+    def __init__(self):
+        super().__init__()
+        self.due = []
+
+    def Set_Plots_Due(self, due):
+        self.due.append(due)
+
+
+class _RefiningPlotDueMeshStub(_RefiningMeshStub):
+    def __init__(self, outcomes):
+        super().__init__(outcomes)
+        self.due = []
+
+    def Set_Plots_Due(self, due):
+        self.due.append(due)
+
+
+class TestPlotInterval:
+    @staticmethod
+    def _params(interval, steps):
+        params = _make_params()
+        params.dt = 0.1
+        params.end_time = 0.1 * steps
+        if interval is not None:
+            params.Plot_Interval = interval
+        return params
+
+    def test_fields_are_plotted_every_interval_and_at_the_end(self):
+        physics = _PhysicsStub()
+        physics.mesh = _PlotDueMeshStub()
+        _TrackingTimeSolver(self._params(3, 7), physics).run()
+
+        assert physics.mesh.plots == 3  # after steps 3, 6 and 7 (the last)
+        assert physics.mesh.measure_plots == 7  # the measures every step
+        assert physics.mesh.due == [False, False, True, False, False, True, True]
+
+    def test_default_plots_every_step(self):
+        physics = _PhysicsStub()
+        physics.mesh = _PlotDueMeshStub()
+        _TrackingTimeSolver(self._params(None, 4), physics).run()
+
+        assert physics.mesh.plots == 4
+        assert physics.mesh.measure_plots == 4
+        assert physics.mesh.due == [True] * 4
+
+    @pytest.mark.parametrize("value", [0, -1, 1.5, True, "2"])
+    def test_rejects_an_invalid_interval(self, value):
+        params = _make_params()
+        params.Plot_Interval = value
+        with pytest.raises(ValueError, match="Plot_Interval"):
+            TimeSolver(params, _PhysicsStub())
+
+    @pytest.mark.parametrize("outcomes, refreshes", [
+        ([True, False, False, False], 1),   # refined in step 1 (not plotted): redrawn after step 2
+        ([False, True, False, False], 0),   # refined in step 2 (plotted): the refinement drew it
+        ([False, False, False], 0),         # never refined
+    ])
+    def test_mesh_plot_is_redrawn_after_refinements_in_skipped_steps(self, monkeypatch, outcomes, refreshes):
+        params = self._params(2, 2)
+        params.MeshRefinement = _refinement_config(max_levels_per_step=1)
+        physics = _RefiningPhysicsStub(outcomes)
+        physics.mesh = _RefiningPlotDueMeshStub(outcomes)
+        calls = []
+        monkeypatch.setattr(time_solver_module, "refresh_mesh_plot",
+                            lambda mesh, config: calls.append(mesh.remesh_epoch) or True)
+        _TrackingTimeSolver(params, physics).run()
+
+        assert physics.mesh.due == [False, True]
+        assert len(calls) == refreshes

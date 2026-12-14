@@ -5,7 +5,8 @@
 // __call__ signature is consumed by the cohesive solid models — its
 // variable-property variant, and point evaluations of the shared fracture
 // relations (eigenstrain directions, failure potential, strength surface)
-// for plotting and tests.
+// for plotting and tests. The reduced and principal-space updates are bound in
+// reduced_cve_pybind.cpp and principal_cve_pybind.cpp.
 
 #include "cohesive_viscoelastic_kernels.h"
 
@@ -21,6 +22,9 @@
 #include <string>
 
 namespace py = pybind11;
+
+void bind_reduced_cve(py::module_& m);
+void bind_principal_cve(py::module_& m);
 
 namespace cohesive_viscoelastic {
 
@@ -270,7 +274,7 @@ struct CVEKernelRunner {
     ///   lambda_v_field    flat (n_ip,)    viscous multiplier          [out]
     ///   lambda_c_field    flat (n_ip*slots,)  cohesive multipliers        [in/out]
     ///   lambda_c_field_old flat (n_ip*slots,) cohesive multipliers prev.  [in]
-    /// with slots = cohesive_multiplier_slots(failureType): 3 for "r2_2L_PSD", 2 otherwise.
+    /// with slots = cohesive_multiplier_slots(failureType): 3 for "r2_opening", 2 otherwise.
     void call(py::array_t<double, py::array::c_style | py::array::forcecast> strains,
               double dt,
               py::array_t<double, py::array::c_style | py::array::forcecast> dam,
@@ -557,7 +561,7 @@ py::tuple py_compute_failure_surface_point(
 /// DP types it is a finite-probe onset diagnostic whose pure deviatoric
 /// direction gives the exact initial Drucker-Prager envelope. Unilateral
 /// compression is retained through compute_failure_surface.
-/// For "r2_2L_PSD" it is the exact onset gauge of the kernel's update
+/// For "r2_opening" it is the exact onset gauge of the kernel's update
 /// (compute_opening_onset) on the principal directions of the strain.
 double py_compute_strength_surface_point(
     double f_t, double f_s, double bulk, double DP_phi, double DP_q,
@@ -711,7 +715,7 @@ PYBIND11_MODULE(_cohesive_viscoelastic_kernels_cpp, m)
     m.def("cohesive_multiplier_slots", &shared_kernels::cohesive_multiplier_slots,
           py::arg("failureType"),
           "Return the number of cohesive multiplier values stored per integration point "
-          "(3 for \"r2_2L_PSD\", 2 otherwise).");
+          "(3 for \"r2_opening\", 2 otherwise).");
 
     m.def("get_cohesive_num_lambdas", &shared_kernels::get_cohesive_num_lambdas,
           py::arg("failureType"),
@@ -776,4 +780,7 @@ PYBIND11_MODULE(_cohesive_viscoelastic_kernels_cpp, m)
              py::arg("lambda_c_field"),
              py::arg("lambda_c_field_old"),
              "Update all integration points using per-IP elastic, creep, and tensile properties.");
+
+    bind_reduced_cve(m);
+    bind_principal_cve(m);
 }
